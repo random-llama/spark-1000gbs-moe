@@ -1,0 +1,105 @@
+\begin{thebibliography}{10}
+
+\bibitem{chen2023accelerating}
+Charlie Chen, Sebastian Borgeaud, Geoffrey Irving, Jean-Baptiste Lespiau,
+  Laurent Sifre, and John Jumper.
+\newblock Accelerating large language model decoding with speculative sampling.
+\newblock {\em arXiv preprint arXiv:2302.01318}, 2023.
+
+\bibitem{deepseek2024v2}
+{DeepSeek-AI}.
+\newblock {DeepSeek-V2}: A strong, economical, and efficient mixture-of-experts
+  language model.
+\newblock {\em arXiv preprint arXiv:2405.04434}, 2024.
+
+\bibitem{deepseek2024v3}
+{DeepSeek-AI}.
+\newblock {DeepSeek-V3} technical report.
+\newblock {\em arXiv preprint arXiv:2412.19437}, 2024.
+
+\bibitem{dinkelbach1967nonlinear}
+Werner Dinkelbach.
+\newblock On nonlinear fractional programming.
+\newblock {\em Management Science}, 13(7):492--498, 1967.
+
+\bibitem{fedus2022switch}
+William Fedus, Barret Zoph, and Noam Shazeer.
+\newblock Switch transformers: Scaling to trillion parameter models with simple
+  and efficient sparsity.
+\newblock {\em Journal of Machine Learning Research}, 23(120):1--39, 2022.
+
+\bibitem{kwon2023vllm}
+Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lianmin Zheng, Cody~Hao Yu,
+  Joseph Gonzalez, Hao Zhang, and Ion Stoica.
+\newblock Efficient memory management for large language model serving with
+  {PagedAttention}.
+\newblock In {\em Proceedings of the 29th Symposium on Operating Systems
+  Principles (SOSP)}, 2023.
+
+\bibitem{leviathan2023speculative}
+Yaniv Leviathan, Matan Kalman, and Yossi Matias.
+\newblock Fast inference from transformers via speculative decoding.
+\newblock In {\em Proceedings of the 40th International Conference on Machine
+  Learning (ICML)}, 2023.
+
+\bibitem{li2025eagle3}
+Yuhui Li, Fangyun Wei, Chao Zhang, and Hongyang Zhang.
+\newblock {EAGLE-3}: Scaling up inference acceleration of large language models
+  via training-time test.
+\newblock {\em arXiv preprint arXiv:2503.01840}, 2025.
+
+\bibitem{micikevicius2022fp8}
+Paulius Micikevicius, Dusan Stosic, Neil Burgess, Marius Cornea, Pradeep Dubey,
+  Richard Grisenthwaite, Sangwon Ha, Alexander Heinecke, Patrick Judd, John
+  Kamalu, et~al.
+\newblock {FP8} formats for deep learning.
+\newblock {\em arXiv preprint arXiv:2209.05433}, 2022.
+
+\bibitem{nvidia2025gb10}
+{NVIDIA Corporation}.
+\newblock {NVIDIA DGX Spark} and {GB10 Grace Blackwell Superchip} architecture
+  specifications.
+\newblock \url{https://www.nvidia.com/en-us/products/workstations/dgx-spark/},
+  2025.
+
+\bibitem{shazeer2017outrageously}
+Noam Shazeer, Azalia Mirhoseini, Krzysztof Maziarz, Andy Davis, Quoc Le,
+  Geoffrey Hinton, and Jeff Dean.
+\newblock Outrageously large neural networks: The sparsely-gated
+  mixture-of-experts layer.
+\newblock {\em International Conference on Learning Representations (ICLR)},
+  2017.
+
+\bibitem{tseng2024qtip}
+Albert Tseng, Qingyao Sun, David Hou, and Christopher De~Sa.
+\newblock {QTIP}: Quantization with trellises and incoherence processing.
+\newblock In {\em Advances in Neural Information Processing Systems (NeurIPS)},
+  2024.
+
+\bibitem{turboderp2025exllamav3}
+turboderp.
+\newblock {ExLlamaV3}: Trellis-quantized llm inference kernels.
+\newblock \url{https://github.com/turboderp-org/exllamav3}, 2025.
+
+\bibitem{williams2009roofline}
+Samuel Williams, Andrew Waterman, and David Patterson.
+\newblock Roofline: An insightful visual performance model for multicore
+  architectures.
+\newblock {\em Communications of the ACM}, 52(4):65--76, 2009.
+
+\bibitem{zhao2025frspec}
+Weilin Zhao, Tengyu Pan, Xu~Han, Yudi Zhang, Ao~Sun, Yuxiang Huang, Kaihuo
+  Zhang, Weilun Zhao, Yuxuan Li, Jianyong Wang, Zhiyuan Liu, and Maosong Sun.
+\newblock {FR-Spec}: Accelerating large-vocabulary language models via
+  frequency-ranked speculative sampling.
+\newblock {\em arXiv preprint arXiv:2502.14856}, 2025.
+
+\bibitem{zheng2024sglang}
+Lianmin Zheng, Liangsheng Yin, Zhiqiang Xie, Chuyue Sun, Jeff Huang, Cody~Hao
+  Yu, Shiyi Cao, Christos Kozyrakis, Ion Stoica, Joseph~E. Gonzalez, Clark
+  Barrett, and Ying Sheng.
+\newblock {SGLang}: Efficient execution of structured language model programs.
+\newblock {\em Advances in Neural Information Processing Systems (NeurIPS)},
+  2024.
+
+\end{thebibliography}

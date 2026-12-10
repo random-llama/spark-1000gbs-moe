@@ -29,6 +29,8 @@ LEDGER_PATH = REPO_DIR / "benchmarks" / "receipts" / "phase11_to_17_ledger.json"
 ENERGY_PATH = REPO_DIR.parent / "hf-DeepSeek-V4.1-Flash-EAQ216-HotBP-TP2" / "artifacts" / "expert_energy_ranking_25841tok.json"
 
 plt.rcParams.update({
+    "pdf.fonttype": 42,
+    "ps.fonttype": 42,
     "font.family": "serif",
     "font.size": 9.5,
     "axes.titlesize": 10.5,

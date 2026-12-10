@@ -4,7 +4,8 @@
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Paper PDF](https://img.shields.io/badge/Paper-main.pdf-b31b1b.svg)](paper/main.pdf)
-[![ReceiptBench Spec v0.1](https://img.shields.io/badge/ReceiptBench-Spec_v0.1-008080.svg)](benchmarks/receipts/receiptbench_v0.1_dgx_spark_tp2.json)
+[![Turnkey Recipe](https://img.shields.io/badge/Playbook-dgx--spark--dsv41--1000gbs--recipe-1B365D.svg)](https://github.com/random-llama/dgx-spark-dsv41-1000gbs-recipe)
+[![ReceiptBench Certified](https://img.shields.io/badge/ReceiptBench-Verify_Live-008080.svg)](https://receiptbench.dev)
 [![Zenodo DOI](https://img.shields.io/badge/Zenodo-DOI_Pending-475569.svg)](CITATION.cff)
 
 > **1,151–1,272 GB/s single-stream (C1) and 2,188–2,326 GB/s concurrent (C8) effective cluster iron** on a 552B-parameter Sparse MoE (DeepSeek-V4.1-Flash, 16.67B active params/tok, 1M context pool) running across two NVIDIA DGX Sparks whose combined physical LPDDR5x wire limit is **546 GB/s** (`2 x 273 GB/s`) — with **0 kernel Xids**, **15/15 semantic quality parity**, and **+14–16 GiB/Spark** free unified RAM post-972K Needle!
@@ -48,7 +49,10 @@ Using the standardized $3.0\text{-bpw}$ active-weight equivalence ($M_{\text{act
 - [`kernels/`](kernels/) — Standalone Apache-2.0 CUDA kernels (`dsv41_coupled_moe_routing.cuh`, `k2_transcode_eaq216.cu`) + `compute-sanitizer` smoke suite (`kernels/smoke_tests/`).
 - [`tools/`](tools/) — Standalone Python GPU transcoders, FP8 prefill shadow builder, `HeadK4` calibrator, Layer-15 probe trainer, and GPG/OpenTimestamps helper (`stamp_priority.sh`).
 - [`docs/`](docs/) — [`ARCHITECTURE_DEEP_DIVE.md`](docs/ARCHITECTURE_DEEP_DIVE.md), [`NEGATIVE_RESULTS.md`](docs/NEGATIVE_RESULTS.md) (7 empirically falsified hypotheses), and [`PORTING_GUIDE.md`](docs/PORTING_GUIDE.md) (vLLM, SGLang, ExLlamaV3, TRT-LLM).
-- [`benchmarks/`](benchmarks/) — Reproducible scorecard harness (`run_ratchet_scorecard.py`) and machine-readable verification receipts (`phase11_to_17_ledger.json`, `receiptbench_v0.1_dgx_spark_tp2.json`).
+- [`benchmarks/`](benchmarks/) — Reproducible scorecard harness (`run_ratchet_scorecard.py`) and machine-readable lab telemetry (`phase11_to_17_ledger.json`, `phase17_scorecard_tp2.json`). Independent Ed25519-signed sustained throughput + Tool-Eval Hard Mode verification lives on [receiptbench.dev](https://receiptbench.dev).
+- [`CREDITS.md`](CREDITS.md) — Full upstream attributions (`DeepSeek-AI`, `Mia-AiLab`, TensorFold/DSpark, `turboderp`/`ExLlamaV3`, `QTIP`, `EAGLE-3`, `FR-Spec`, Dinkelbach, and NVIDIA).
+
+> **Looking for the 3-command 2x DGX Spark deployment guide?** See the companion turnkey playbook repo: **[`random-llama/dgx-spark-dsv41-1000gbs-recipe`](https://github.com/random-llama/dgx-spark-dsv41-1000gbs-recipe)**.
 
 This repository is strictly **clean-room**: zero proprietary binaries (`.cubin`/`.so`), zero redistributed model weights, and zero private IPs or credentials. See [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md), [`LICENSE`](LICENSE), [`NOTICE`](NOTICE), and [`CITATION.cff`](CITATION.cff).
 

@@ -11,7 +11,7 @@ authors:
     affiliation: "Random Llama Software, LLC"
     website: "https://randomllama.dev"
     # orcid: "https://orcid.org/0000-0000-0000-0000"  # Fill before public release
-repository-code: "https://github.com/randomllama/spark-1000gbs-moe"
+repository-code: "https://github.com/random-llama/spark-1000gbs-moe"
 url: "https://randomllama.dev"
 identifiers:
   - type: doi

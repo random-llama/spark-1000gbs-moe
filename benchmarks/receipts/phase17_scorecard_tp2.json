@@ -1,7 +1,9 @@
 {
-  "receiptbench_spec_version": "0.1",
-  "receipt_id": "rb-dgx-spark-tp2-dsv41-p17-20261209",
-  "generated_utc": "2026-12-10T02:15:00Z",
+  "schema": "beastllama-lab-scorecard/1.0",
+  "scorecard_id": "lab-dgx-spark-tp2-dsv41-p17-20261210",
+  "canonical_profile": "T7_clean_pre1017_c5534b90",
+  "receiptbench_live_url": "https://receiptbench.dev/",
+  "generated_utc": "2026-12-10T19:40:00Z",
   "submitter": {
     "name": "Robert Hattala",
     "organization": "Random Llama Software, LLC",
@@ -129,6 +131,13 @@
         "json384": 1210.3,
         "c8_steady": 2172.7
       },
+      "parity_audit_15_prompt_c5534b90": {
+        "coal4_literal_pass": "13/15",
+        "coal4_wall_s": 21.38,
+        "raft_542_pass": true,
+        "abliteration_nonrefusal_pass": true,
+        "note": "P07 truncated at max_tokens=250 mid-LaTeX; P08 missed parallel canary tool schema on censored pre-1017."
+      },
       "xids": 0
     },
     "T7_clean_mia1017_attn3b_45ee5d0f": {
@@ -171,7 +180,7 @@
     }
   },
   "signature": {
-    "status": "UNSIGNED_LOCAL_STAGE",
-    "instructions": "Run tools/stamp_priority.sh to generate SHA256SUMS.txt.asc (GPG) and .ots (OpenTimestamps) proofs before submission."
+    "status": "LAB_SCORECARD_SHA256_MANIFEST",
+    "note": "Internal Dual-Spark micro-benchmark telemetry hashed in SHA256SUMS.txt and stamped via OpenTimestamps. For independently verifiable Ed25519-signed sustained throughput + Tool-Eval Hard Mode proof, see the linked receiptbench.dev Certified run."
   }
 }

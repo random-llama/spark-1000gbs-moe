@@ -19,11 +19,13 @@ tools in `tools/` and `reproduce/`.
 
 | Component | Upstream Project / Author | License | Relationship |
 |---|---|---|---|
-| **DeepSeek-V4.1-Flash** base weights & architecture (MLA + 384-expert MoE + MTP) | DeepSeek AI | DeepSeek Model License | Upstream base model; not redistributed here. Users must obtain weights directly under DeepSeek's license terms. |
-| **DeepSeek-V4.1-Flash EXL3 EAQ** quantized checkpoints (`c5534b90`, `45ee5d0f`) | Mia-AiLab / DeepSeek community | Upstream checkpoint license | Input checkpoints read locally by `tools/transcode_eaq216.py` and `tools/build_fp8_prefill_shadow.py`. Not redistributed here. |
-| **EXL3 / QTIP** 256-weight 16x16 trellis quantization & Hadamard transform math | turboderp (`exllamav3`) / RelaxML (`qtip`) | MIT License | Mathematical format lineage and optional `exllamav3` Python helper bindings used during offline transcoding. |
-| **CUDA Runtime & Driver Headers** (`cuda_runtime.h`, `cuda_fp16.h`, `cuda_bf16.h`, `cuda_fp8.h`) | NVIDIA Corporation | NVIDIA CUDA Toolkit EULA | System-installed headers linked at compile time on user machines; not vendored here. |
-| **ReceiptBench Verification Format** (`receiptbench.dev` Spec v0.1) | Random Llama Software, LLC / ReceiptBench | Apache-2.0 | Open hardware-receipt verification schema included under `benchmarks/receipts/`. |
+| **DeepSeek-V4.1-Flash** base weights & architecture (MLA + 384-expert MoE + MTP) | DeepSeek-AI | Upstream DeepSeek Model License / MIT (per Hugging Face repo) | Upstream base model; not redistributed here. Users obtain weights directly under upstream terms. |
+| **DeepSeek-V4.1-Flash EXL3** quantized base checkpoints (`c5534b90`, `45ee5d0f`) | Mia-AiLab | MIT License (per `Mia-AiLab/DeepSeek-V4.1-Flash-EXL3-3.0bpw`) | Input checkpoints read locally by `tools/transcode_eaq216.py` and `tools/build_fp8_prefill_shadow.py`. Not redistributed here. |
+| **TensorFold / DSpark Runtime (`TFDSRK01`)** | Upstream TensorFold / DSpark contributors | Upstream runtime license | Experimental host serving runtime; zero upstream binaries or compiled `.cubin`/`.so` blobs are distributed here. |
+| **EXL3 / QTIP** 256-weight 16x16 trellis quantization & Hadamard transform math | `turboderp` (`ExLlamaV3`) / Tseng et al. (`QTIP`, Cornell) | MIT License | Mathematical format lineage and optional `exllamav3` Python helper bindings used during offline transcoding. |
+| **Speculative Decoding & Optimal Stopping Literature** | Li et al. (`EAGLE-3`), Zhao et al. (`FR-Spec`), Dinkelbach (1967) | Academic citations | Theoretical foundations cited in `paper/main.tex` and `CREDITS.md`. |
+| **CUDA Runtime, DGX Spark & Playbook Conventions** | NVIDIA Corporation (`DGX Spark` GB10, `NVIDIA/dgx-spark-playbooks`) | NVIDIA CUDA Toolkit EULA / Apache-2.0 | System-installed headers linked at compile time; playbook structure conventions. |
+| **ReceiptBench Verification Standard** (`receiptbench.dev`, `sparklab`, `tool-eval-bench`) | Random Llama Software, LLC / `harshilmathur` / `SeraphimSerapis` | Apache-2.0 / MIT | Signed hardware-receipt verification standard and pinned evaluation harnesses. |
 
 ## Citation & Attribution
 

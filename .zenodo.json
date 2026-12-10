@@ -1,0 +1,52 @@
+{
+  "title": "Breaking the LPDDR5x Memory Wall on 552B Sparse MoEs: Coupled Roofline-Split Precision, Dual-Plane SASS Speculation, and Free-Ride Expert Coalescing on Dual NVIDIA DGX Sparks",
+  "upload_type": "software",
+  "license": "Apache-2.0",
+  "access_right": "open",
+  "version": "1.0.0",
+  "publication_date": "2026-12-10",
+  "creators": [
+    {
+      "name": "Hattala, Robert",
+      "affiliation": "Random Llama Software, LLC"
+    }
+  ],
+  "description": "<p>Clean-room CUDA kernels, GPU trellis transcoding tools, Layer-15 speculative survival probes, benchmark scorecards, and academic whitepaper demonstrating how six coupled hardware-software primitives break the 546 GB/s physical LPDDR5x memory wall on dual NVIDIA DGX Sparks (2x GB10, TP=2, 1M context pool, 0 Xids) serving DeepSeek-V4.1-Flash (552B total / 16.67B active).</p><p><strong>Canonical Phase 17.1 Scorecard (T7-pre1017 on c5534b90, TP=2, 0 Xids):</strong> 83.42 tok/s Maritime prose512 (647 GB/s), 95.85–96.41 tok/s Raft prose200 (743–747 GB/s), 142.94 tok/s code200 (164.07 tok/s / 1,272 GB/s on secondary Mia-1017 transfer with 15/15 semantic parity), 156.13 tok/s Peak JSON 384 (1,210 GB/s), 223.9–233.5 tok/s steady C4, 280.3–300.1 tok/s steady C8 (2,173–2,326 GB/s effective cluster iron), 2,679 tok/s cold 32K prefill, and 2,172 tok/s 972K Needle PASS while reclaiming +15–18 GiB/Spark unified RAM.</p><p><strong>Clean-Room Guarantee:</strong> Ships Apache-2.0 source code, calibration JSONs, and documentation only — zero upstream runtime binaries and zero redistributed model weights. See CREDITS.md for full attribution to DeepSeek-AI, Mia-AiLab, TensorFold/DSpark contributors, turboderp (ExLlamaV3), Tseng et al. (QTIP), Li et al. (EAGLE-3), Zhao et al. (FR-Spec), Dinkelbach, and NVIDIA.</p>",
+  "keywords": [
+    "mixture-of-experts",
+    "sparse-moe",
+    "speculative-decoding",
+    "quantization",
+    "exl3",
+    "blackwell",
+    "dgx-spark",
+    "gb10",
+    "lpddr5x",
+    "cuda",
+    "memory-bandwidth",
+    "deepseek",
+    "receiptbench"
+  ],
+  "related_identifiers": [
+    {
+      "identifier": "https://github.com/random-llama/spark-1000gbs-moe",
+      "relation": "isSupplementTo",
+      "resource_type": "software"
+    },
+    {
+      "identifier": "https://github.com/random-llama/dgx-spark-dsv41-1000gbs-recipe",
+      "relation": "isDocumentedBy",
+      "resource_type": "software"
+    },
+    {
+      "identifier": "https://huggingface.co/randomllama/DeepSeek-V4.1-Flash-EAQ216-HotBP-TP2",
+      "relation": "references",
+      "resource_type": "dataset"
+    },
+    {
+      "identifier": "https://receiptbench.dev",
+      "relation": "isCitedBy",
+      "resource_type": "other"
+    }
+  ]
+}
