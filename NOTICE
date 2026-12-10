@@ -1,0 +1,27 @@
+spark-1000gbs-moe
+Breaking the LPDDR5x Memory Wall on 552B Sparse MoEs: Coupled Roofline-Split
+Precision, Dual-Plane SASS Speculation, and Free-Ride Expert Coalescing
+
+Copyright 2026 Robert Hattala / Random Llama Software, LLC (randomllama.dev)
+
+This product includes original CUDA kernels, GPU trellis transcoders,
+calibration scripts, benchmark harnesses, empirical verification receipts,
+and academic research documentation developed by Robert Hattala at
+Random Llama Software, LLC.
+
+Mandatory Attribution Notice (Apache License 2.0, Section 4(d)):
+Any redistribution or derivative work incorporating these kernels,
+transcoding tools, calibration artifacts, or algorithmic primitives must
+retain this NOTICE file and credit:
+
+  Robert Hattala, Random Llama Software, LLC (randomllama.dev)
+  "Breaking the LPDDR5x Memory Wall on 552B Sparse MoEs: Coupled
+   Roofline-Split Precision, Dual-Plane SASS Speculation, and Free-Ride
+   Expert Coalescing on Dual NVIDIA DGX Sparks" (December 2026)
+
+Upstream Model & Format Acknowledgements (see THIRD_PARTY_LICENSES.md):
+- DeepSeek-V4.1-Flash base architecture and weights remain subject to the
+  upstream DeepSeek Model License.
+- EXL3 trellis quantization format lineage builds on ExLlamaV3 / QTIP
+  (MIT License). No third-party proprietary serving binaries or closed-source
+  precompiled `.cubin` artifacts are distributed in this repository.

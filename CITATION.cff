@@ -1,0 +1,47 @@
+cff-version: 1.2.0
+message: "If you use these kernels, transcoding tools, calibration artifacts, or empirical findings in your research or software, please cite this work."
+type: software
+title: "Breaking the LPDDR5x Memory Wall on 552B Sparse MoEs: Coupled Roofline-Split Precision, Dual-Plane SASS Speculation, and Free-Ride Expert Coalescing on Dual NVIDIA DGX Sparks"
+version: "1.0.0"
+date-released: "2026-12-09"
+license: Apache-2.0
+authors:
+  - family-names: "Hattala"
+    given-names: "Robert"
+    affiliation: "Random Llama Software, LLC"
+    website: "https://randomllama.dev"
+    # orcid: "https://orcid.org/0000-0000-0000-0000"  # Fill before public release
+repository-code: "https://github.com/randomllama/spark-1000gbs-moe"
+url: "https://randomllama.dev"
+identifiers:
+  - type: doi
+    value: "10.5281/zenodo.PENDING"
+    description: "Zenodo archival DOI (mint on public release)"
+  - type: doi
+    value: "10.57967/hf/PENDING"
+    description: "Hugging Face companion artifact DOI (mint on public release)"
+keywords:
+  - mixture-of-experts
+  - sparse-moe
+  - speculative-decoding
+  - quantization
+  - exl3
+  - blackwell
+  - dgx-spark
+  - gb10
+  - lpddr5x
+  - cuda
+  - memory-bandwidth
+  - deepseek
+preferred-citation:
+  type: article
+  authors:
+    - family-names: "Hattala"
+      given-names: "Robert"
+      affiliation: "Random Llama Software, LLC"
+  title: "Breaking the LPDDR5x Memory Wall on 552B Sparse MoEs: Coupled Roofline-Split Precision, Dual-Plane SASS Speculation, and Free-Ride Expert Coalescing on Dual NVIDIA DGX Sparks"
+  year: 2026
+  month: 12
+  publisher:
+    name: "Random Llama Software, LLC"
+  notes: "Preprint and open-source artifact bundle; ReceiptBench Spec v0.1 verified."

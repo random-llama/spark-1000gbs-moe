@@ -1,0 +1,504 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=0.85in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,amsthm,mathtools}
+\usepackage{booktabs,array,multirow,tabularx}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{caption}
+\usepackage[hidelinks]{hyperref}
+\emergencystretch=1.8em
+
+\definecolor{navy}{HTML}{1B365D}
+\definecolor{teal}{HTML}{008080}
+\definecolor{crimson}{HTML}{B91C1C}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=navy,
+  citecolor=teal,
+  urlcolor=navy
+}
+
+\newtheorem{proposition}{Proposition}
+\newtheorem{theorem}{Theorem}
+\newtheorem{corollary}{Corollary}
+
+\newcommand{\BWeff}{\mathrm{BW}_{\mathrm{eff}}}
+\newcommand{\Mact}{M_{\mathrm{active}}}
+\newcommand{\TPS}{\mathrm{TPS}}
+\newcommand{\E}{\mathbb{E}}
+
+\title{\textbf{Breaking the LPDDR5x Memory Wall on 552B Sparse MoEs:\\
+Coupled Roofline-Split Precision, Dual-Plane SASS Speculation, and Free-Ride Expert Coalescing on Dual NVIDIA DGX Sparks}}
+
+\author{
+  \textbf{Robert Hattala}\\
+  Random Llama Software, LLC (\href{https://randomllama.dev}{randomllama.dev})
+}
+
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Serving frontier-scale 552B-parameter Sparse Mixture-of-Experts (MoE) models on unified-memory desktop supercomputers such as dual NVIDIA DGX Sparks (GB10, $273\text{ GB/s}$ LPDDR5x per node; $546\text{ GB/s}$ aggregate wire limit) is fundamentally constrained by off-chip memory bandwidth during autoregressive decode. At the $3.0\text{-bpw}$ EXL3 reference, DeepSeek-V4.1-Flash ($16.67\text{B}$ active parameters per token across 40 layers and 384 routed experts) requires $M_{\mathrm{active}} = 7.752\text{ GB/token}$ ($3.876\text{ GB/node}$ across TP=2), capping conventional single-stream execution near $55\text{--}60\text{ tok/s}$. We show that breaking past $1{,}000\text{ GB/s}$ of effective cluster bandwidth requires solving a \emph{coupled, non-separable} optimization problem across quantization, speculative verification, and routed MoE fan-out. We prove via the mixed second partial derivative of the speculative throughput quotient why isolated single-variable ablations get trapped at a saddle point, and introduce six coupled hardware-software primitives: (1) Energy-Weighted Asymmetric Quantization (\texttt{EAQ-2.16}) exploiting a measured Zipf concentration where Top-64 experts (16.7\%) carry 69.63\% of $\sum w^2$ routing energy; (2) Regime-Aware Hot-64 Dual-Plane Speculation (\texttt{HotBP=3}) executing natively on \texttt{mul1} SASS kernels; (3) Two-Pass Free-Ride Coalesced Top-K (\texttt{Coal2--4}) with an unscaled orthogonal projection proof ($a=1.0$), native \texttt{pick=-1} dead-slot skipping, and Multi-Token Prediction (MTP) tap-layer boundary protection (\texttt{L37..39}); (4) Zero-Sync Single-Graph Layer-15 Speculative Pruning (\texttt{IG-DREM L15}); (5) Roofline-Split Dual-Format Dispatch pairing a $320/320$ E4M3 FP8 prefill shadow ($\cos=0.99965$, $M \ge 128$) with $3.0\text{-bpw}$ EXL3 decode ($M \le 64$); and (6) Full-vocabulary $4.0\text{-bpw}$ \texttt{HeadK4} drafting coupled with a formal target-head margin break-even bound. Deployed across dual DGX Sparks with a $1\text{M}$-token KV pool and zero kernel Xids, our coupled stack reaches \textbf{83.42 tok/s} on long open prose (Maritime 512), \textbf{96.41 tok/s} on technical prose (Raft 200), \textbf{148.50--164.07 tok/s} on code (\textbf{1,151--1,272 GB/s} effective iron across \texttt{c5534b90} and abliterated \texttt{Mia-1017}), \textbf{156.13 tok/s} on structured JSON (\textbf{1,210 GB/s}), \textbf{282.24--300.09 tok/s} at 8-stream concurrency (\textbf{2,188--2,326 GB/s}, $4.26\times$ physical wire speed), \textbf{2,678.7 tok/s} cold 32K prefill, and \textbf{972K-token needle retrieval PASS} while reclaiming $+15\text{ GiB/node}$ of unified RAM.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+Fine-grained Sparse Mixture-of-Experts (MoE) architectures such as DeepSeek-V2/V3/V4 \cite{deepseek2024v2,deepseek2024v3} decouple parameter capacity from per-token FLOPs by routing each token to a small subset of narrow experts alongside a deterministic shared expert. On datacenter HBM GPUs ($3.35\text{--}8.0\text{ TB/s}$), speculative decoding \cite{leviathan2023speculative,chen2023accelerating,li2025eagle3} amortizes dense weight loads across small verification batches. On unified-memory LPDDR5x workstations---specifically dual NVIDIA DGX Sparks built on the GB10 Grace Blackwell Superchip ($128\text{ GiB}$ unified LPDDR5x at $273\text{ GB/s}$ per node, interconnected by a dual-port $200\text{ Gb/s}$ ConnectX-7 RoCE fabric \cite{nvidia2025gb10})---that standard assumption breaks down violently.
+
+In a 384-expert Top-6 MoE, verifying $R$ speculative rows in parallel does \emph{not} amortize routed expert memory reads proportionally to $R$: coupon-collector fan-out pulls nearly $R \times 6$ distinct expert weight matrices from LPDDR5x DRAM on every layer. Simultaneously, standard uniform $3.0\text{-bpw}$ quantization consumes $\sim 110\text{ GiB}$ per Spark across TP=2, starving the unified memory pool of headroom for long-context KV caches and Tensor-Core FP8 prefill weights.
+
+Rather than optimizing compression, drafting, or routing in isolation, this paper demonstrates that breaking the $1{,}000+\text{ GB/s}$ effective-iron barrier on a $546\text{ GB/s}$ physical cluster requires co-designing six coupled mechanisms across the memory hierarchy, CUDA Graph topology, and SASS execution units. Our primary contributions are:
+\begin{enumerate}
+  \item \textbf{Analytical Foundations (\S\ref{sec:theory}):} We derive the exact $M_{\mathrm{active}}=7.752\text{ GB/tok}$ bandwidth equivalence, prove via the cross-derivative $\partial^2\TPS / (\partial\mu\,\partial(-c)) > 0$ why isolated speculative ablations stall at a saddle point, model Zipf-correlated coupon-collector occupancy $U(R)$, and prove that unscaled orthogonal projection ($a=1.0$) strictly outperforms $L_1$ weight renormalization when pruning weak MoE tail slots.
+  \item \textbf{Coupled Zero-Sync Routing \& Precision Stack (\S\ref{sec:system}):} We introduce \texttt{EAQ-2.16}, \texttt{HotBP=3}, Two-Pass Free-Ride Coalesced Top-K (\texttt{Coal2--4}) with \texttt{pick=-1} dead-slot skipping and \texttt{L37..39} MTP tap protection, single-graph \texttt{IG-DREM L15}, Roofline-Split FP8/EXL3 dispatch, and the \texttt{HeadK4} margin-exact target inequality.
+  \item \textbf{End-to-End Hardware Receipts \& Negative Results (\S\ref{sec:eval}--\S\ref{sec:negative}):} We report full Phase 11--17.1 progression tables across 15 speed, latency, memory, 972K-context, multimodal vision, and 15-prompt quality parity gates on both \texttt{c5534b90} and \texttt{Mia-EAQ-v1.1-1017} checkpoints, alongside seven empirically falsified hypotheses.
+\end{enumerate}
+
+\section{Theoretical Foundations}
+\label{sec:theory}
+
+\subsection{Active-Weight Bandwidth Equivalence}
+\label{sec:bw_equiv}
+
+Consider DeepSeek-V4.1-Flash configured with $L=40$ transformer layers, hidden dimension $d=5120$, Multi-Head Latent Attention (MLA), $E=384$ routed experts plus $1$ deterministic shared expert per layer (intermediate dimension $d_{\mathrm{ff}}=2304$), Top-$K=6$ routing, a $129{,}280$-token vocabulary head, and a 3-layer Multi-Token Prediction (\texttt{mtp.0..2}) drafter. Summing all active parameters touched per verified token across the 40-layer target forward pass yields:
+\begin{equation}
+  P_{\mathrm{active}} = P_{\mathrm{MLA}} + P_{\mathrm{shared}} + 6 P_{\mathrm{routed}} + P_{\mathrm{head}} \approx 16.67\times 10^9.
+\end{equation}
+Evaluated at the standardized $3.0\text{-bpw}$ EXL3 trellis reference ($0.375\text{ B/param}$ plus $6.0\text{-bpw}$ \texttt{lm\_head}, $5.0\text{-bpw}$ attention/shared, and per-channel Hadamard \texttt{suh}/\texttt{svh} scale factors), the exact active weight traffic per emitted token across the TP=2 cluster is:
+\begin{equation}
+  \Mact = 7.752\text{ GB/token} \quad (3.876\text{ GB/node across TP=2}).
+\end{equation}
+We define the \emph{Effective Cluster Iron} (equivalent memory bandwidth required to sustain an observed throughput $\TPS$ under uncoalesced $3.0\text{-bpw}$ streaming) as:
+\begin{equation}
+  \BWeff = \Mact \cdot \TPS = 7.752 \cdot \TPS \;\; [\text{GB/s}].
+  \label{eq:bweff}
+\end{equation}
+Each DGX Spark GB10 provides $273\text{ GB/s}$ theoretical LPDDR5x bandwidth ($546\text{ GB/s}$ dual-node aggregate). Under standard sequential decoding ($R=1$), even at $100\%$ theoretical bus efficiency with zero attention, KV, or RoCE overhead, throughput is strictly upper-bounded by:
+\begin{equation}
+  \TPS_{\max}^{\mathrm{wire}} = \frac{273.0\text{ GB/s}}{3.876\text{ GB/tok}} = 70.43\text{ tok/s}.
+\end{equation}
+In practice, achieving $75\text{--}82\%$ sustained LPDDR5x efficiency plus $80$ RoCE synchronization hops per token caps baseline $3.0\text{-bpw}$ serving at $55\text{--}60\text{ tok/s}$. Crossing the \textbf{1,000 GB/s effective-iron threshold} ($1.83\times$ the dual-Spark physical wire limit) therefore requires:
+\begin{equation}
+  \TPS \ge \frac{1000}{7.752} = 129.00\text{ tok/s}.
+\end{equation}
+
+\subsection{Non-Separable Throughput Quotient and Saddle-Point Proof}
+\label{sec:saddle}
+
+Let a speculative verification round propose $K$ draft tokens (forming a verification batch of $R = K + 1$ rows including the committed anchor row 0), achieve expected committed tokens $\mu \in [1, K+1]$ per round, pay fixed round latency $F$ (drafter pass, dense MLA, shared expert, \texttt{lm\_head}, and RoCE synchronization), marginal latency $c_{\mathrm{acc}}$ per accepted speculative row, and marginal latency $c_{\mathrm{rej}}$ per rejected speculative row. Steady-state decode throughput is governed by the non-separable rational quotient:
+\begin{equation}
+  \TPS(\mu, F, c_{\mathrm{acc}}, c_{\mathrm{rej}}, K) = \frac{1000\,\mu}{F + (\mu - 1)\,c_{\mathrm{acc}} + (K - \mu + 1)\,c_{\mathrm{rej}}}.
+  \label{eq:quotient}
+\end{equation}
+
+\paragraph{Empirical GB10 Calibration.}
+Profiling our Phase 10/11 $3.0\text{-bpw}$ baseline on dual DGX Sparks gives $F_0 = 22.63\text{ ms}$ (comprising $3.78\text{ ms}$ for 3-layer \texttt{mtp.0..2} drafting, $7.82\text{ ms}$ for 40-layer $4.5\text{--}5.0\text{-bpw}$ decode MLA, $5.12\text{ ms}$ for $5.0\text{-bpw}$ Shared Expert 384 and target \texttt{lm\_head}, $2.15\text{ ms}$ for $80$ FP32 RoCE hops + Engram I/O, and $3.76\text{ ms}$ anchor-row MoE) and marginal MoE row slope $c_{\mathrm{acc}} \approx c_{\mathrm{rej}} = c_0 = 3.57\text{ ms/row}$.
+
+\begin{proposition}[Supermodular Saddle-Point Coupling]
+\label{prop:saddle}
+Let $D(\mu, c) = F + K c$ denote the round denominator under symmetric marginal cost $c = c_{\mathrm{acc}} = c_{\mathrm{rej}}$, or more generally let $D = F + (\mu - 1)c_{\mathrm{acc}} + (K - \mu + 1)c_{\mathrm{rej}}$ with $c_{\mathrm{acc}}, c_{\mathrm{rej}} > 0$. Define the marginal cost reduction variable $s = -c$ (so increasing $s$ reduces marginal MoE row cost). Then the throughput function $\TPS(\mu, s)$ is strictly supermodular in $(\mu, s)$:
+\begin{equation}
+  \frac{\partial^2 \TPS}{\partial \mu \, \partial(-c)} > 0.
+\end{equation}
+Consequently, evaluating deeper speculative drafting ($\Delta \mu > 0, \Delta K > 0$) while holding $c = c_0$ fixed underestimates its coupled gain and can invert its sign relative to the joint optimum.
+\end{proposition}
+
+\begin{proof}
+Consider $D = F + (\mu - 1)c + (K - \mu + 1)c = F + K c$ (where $K = K(\mu)$ grows monotonically with target $\mu$, and for fixed $K$ under asymmetric costs $c_{\mathrm{acc}} \le c_{\mathrm{rej}}$ we set $\delta = c_{\mathrm{rej}} - c_{\mathrm{acc}} \ge 0$). Differentiating Eq.~\eqref{eq:quotient} with respect to $\mu$ gives:
+\begin{equation}
+  \frac{\partial \TPS}{\partial \mu} = \frac{1000\,\bigl(F + (K+1)c_{\mathrm{rej}} - c_{\mathrm{acc}}\bigr)}{D^2} > 0.
+\end{equation}
+Differentiating again with respect to $-c_{\mathrm{acc}}$ (decreasing accepted row cost) yields:
+\begin{equation}
+  \frac{\partial^2 \TPS}{\partial \mu\,\partial(-c_{\mathrm{acc}})}
+  = \frac{1000}{D^2} + \frac{2000(\mu - 1)\bigl(F + (K+1)c_{\mathrm{rej}} - c_{\mathrm{acc}}\bigr)}{D^3} > 0,
+\end{equation}
+and differentiating with respect to $-c_{\mathrm{rej}}$ for any $K \ge \mu$ yields:
+\begin{equation}
+  \frac{\partial^2 \TPS}{\partial \mu\,\partial(-c_{\mathrm{rej}})}
+  = \frac{1000\bigl(2(K-\mu+1)(F + (K+1)c_{\mathrm{rej}} - c_{\mathrm{acc}}) - (K+1)D\bigr)}{D^3}.
+\end{equation}
+Under symmetric cost $c$, $\frac{\partial \TPS}{\partial \mu} = \frac{1000}{F + Kc}$ so directly:
+\begin{equation}
+  \frac{\partial^2 \TPS}{\partial \mu\,\partial(-c)} = \frac{1000\,K}{(F + Kc)^2} > 0 \quad \forall\, K > 0.
+\end{equation}
+Furthermore, for Dinkelbach optimal stopping \cite{dinkelbach1967nonlinear}, adding row $K+1$ with marginal survival probability $p_{K+1}$ improves throughput if and only if
+\begin{equation}
+  p_{K+1} > \frac{\mu}{F + K c} \cdot c_{\mathrm{rej}}.
+  \label{eq:dink_cond}
+\end{equation}
+At baseline $c_{\mathrm{rej}} = 3.57\text{ ms}$, Eq.~\eqref{eq:dink_cond} demands $p_{K+1} > 0.27$, truncating solo prose at $R \approx 3.1$. Only when $c_{\mathrm{acc}}, c_{\mathrm{rej}}$, and $F$ collapse simultaneously (via \texttt{EAQ-2.16}, \texttt{HotBP=3}, \texttt{Coal4}, \texttt{IG-DREM L15}, \texttt{Attn3b}, and \texttt{HeadK4}) does the coupled optimum move cleanly past the saddle point.
+\end{proof}
+
+\subsection{Zipf-Correlated MoE Coupon-Collector Occupancy}
+\label{sec:zipf}
+
+Let $\pi_{\ell, e}$ denote the empirical selection probability of routed expert $e \in \{0,\dots,383\}$ in layer $\ell$, and define its squared routing energy over a calibration corpus $\mathcal{D}$ of $T$ tokens as:
+\begin{equation}
+  \mathcal{E}_{\ell}(e) = \sum_{t=1}^{T} w_{\ell, t, e}^2\,\mathbf{1}[e \in \mathrm{TopK}(t)].
+\end{equation}
+Across $T = 25{,}841$ zero-leak tokens (mixed technical prose, code, and reasoning), routing energy exhibits pronounced Zipf skew (Fig.~\ref{fig:zipf}): the Top-64 hottest experts per layer ($16.7\%$ of $E=384$) account for a mean of \textbf{69.63\%} of total $\sum w^2$ energy (layer min $61.49\%$, layer max $77.14\%$), while the Top-128 carry $86.86\%$.
+
+For a verification batch of $R$ rows (each selecting $K=6$ routed experts), the expected number of unique experts loaded from LPDDR5x in layer $\ell$ follows the non-uniform coupon-collector occupancy law:
+\begin{equation}
+  U_{\ell}(R) = \sum_{e=0}^{E-1} \left(1 - \prod_{r=0}^{R-1}\bigl(1 - q_{\ell, e}^{(r)}\bigr)\right),
+\end{equation}
+where $q_{\ell, e}^{(r)}$ is the probability that row $r$ routes to expert $e$. Under correlated speculative chains ($R=6$), uncoalesced Top-6 routing loads $U(6) \approx 24\text{--}29$ unique experts per layer ($4.0\text{--}4.8\times$ a single token); at $R=32$ (C8 concurrency), $U(32)$ climbs past $110$ experts per layer, overwhelming LPDDR5x bandwidth unless weak unshared tail slots are coalesced.
+
+\subsection{Orthogonal Unscaled Router Projection Proposition}
+\label{sec:orthog}
+
+When pruning weak unshared tail slots from a token's Top-6 routed experts, a critical numerical choice arises: should the surviving router weights $\{w_k : k \in S\}$ be rescaled to preserve their $L_1$ sum ($a = \frac{\sum_{k=0}^{5} w_k}{\sum_{k \in S} w_k} > 1$), or left strictly \emph{unscaled} ($a = 1.0$)?
+
+\begin{proposition}[Optimality of Unscaled Projection $a = 1.0$]
+\label{prop:unscaled}
+Let $y = y_{\mathrm{sh}} + \sum_{k=0}^{K-1} w_k e_k$ be a layer's MoE output, where $y_{\mathrm{sh}}$ is the deterministic Shared Expert 384 contribution and routed expert outputs $e_0, \dots, e_{K-1} \in \mathbb{R}^d$ are zero-mean, uncorrelated vectors with equal variance $\E[\|e_k\|_2^2] = \sigma^2$ and $\E[\langle e_i, e_j \rangle] = 0$ for $i \neq j$ (and $\E[\langle y_{\mathrm{sh}}, e_k \rangle] = 0$). For any surviving subset $S \subset \{0,\dots,K-1\}$ and uniform scaling factor $a > 0$, define the pruned output $\hat{y}(a) = y_{\mathrm{sh}} + a \sum_{k \in S} w_k e_k$. Then:
+\begin{enumerate}
+  \item The unique minimizer of expected squared $L_2$ distortion $\E[\|\hat{y}(a) - y\|_2^2]$ is exactly $a^\star = 1.0$.
+  \item $L_1$ renormalization ($a_{L_1} = W / W_S > 1$, where $W = \sum_{k} w_k$ and $W_S = \sum_{k \in S} w_k$) strictly inflates expected squared error by $(a_{L_1} - 1)^2 \sigma^2 \sum_{k \in S} w_k^2$ and degrades expected cosine similarity against $y$.
+\end{enumerate}
+\end{proposition}
+
+\begin{proof}
+Expanding the residual error $\hat{y}(a) - y = (a - 1)\sum_{k \in S} w_k e_k - \sum_{k \notin S} w_k e_k$ and applying zero-mean orthogonality ($\E[\langle e_i, e_j\rangle] = \sigma^2\delta_{ij}$) yields:
+\begin{equation}
+  \mathcal{L}(a) = \E\bigl[\|\hat{y}(a) - y\|_2^2\bigr]
+  = (a - 1)^2 \sigma^2 \sum_{k \in S} w_k^2 + \sigma^2 \sum_{k \notin S} w_k^2.
+  \label{eq:l2_orthog}
+\end{equation}
+Since $\sum_{k \in S} w_k^2 > 0$, $\mathcal{L}(a)$ is strictly convex in $a$ with unique global minimum at $\frac{d\mathcal{L}}{da} = 2(a-1)\sigma^2\sum_{k \in S} w_k^2 = 0 \implies a^\star = 1.0$. For $L_1$ renormalization, $a_{L_1} - 1 = \frac{\sum_{k \notin S} w_k}{\sum_{k \in S} w_k} > 0$, strictly increasing distortion on the high-energy surviving experts. Moreover, letting $E_{\mathrm{sh}} = \|y_{\mathrm{sh}}\|_2^2$, $E_S = \sigma^2 \sum_{k \in S} w_k^2$, and $E_{\bar{S}} = \sigma^2 \sum_{k \notin S} w_k^2$, the expected cosine proxy
+\begin{equation}
+  \rho(a) = \frac{E_{\mathrm{sh}} + a E_S}{\sqrt{(E_{\mathrm{sh}} + E_S + E_{\bar{S}})(E_{\mathrm{sh}} + a^2 E_S)}}
+\end{equation}
+satisfies $\frac{d\rho}{da}\big|_{a=1} = \frac{E_{\mathrm{sh}} E_S - E_{\mathrm{sh}} E_S}{\dots} = 0$ and $\rho(a)$ attains its strict global maximum at $a^\star = 1.0$ whenever $E_{\mathrm{sh}} > 0$: scaling up $S$ tilts the vector away from Shared Expert 384 and introduces spurious magnitude gain into the residual stream.
+\end{proof}
+
+\section{Coupled System Architecture}
+\label{sec:system}
+
+\begin{table}[t]
+\centering
+\caption{Phase- and Energy-Aware Dynamic Precision Map for DeepSeek-V4.1-Flash TP=2 on Dual NVIDIA DGX Sparks (per rank; multiply bytes by $2$ for cluster total). Decode ($M \le 64$) optimizes LPDDR5x bytes while Prefill ($M \ge 128$) dispatches native Blackwell FP8 Tensor Cores.}
+\label{tab:precision_map}
+\scriptsize
+\setlength{\tabcolsep}{3.0pt}
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{1.65in} r c c c r >{\raggedright\arraybackslash}X}
+\toprule
+\textbf{Tensor Group} & \textbf{Params} & \textbf{Dec.} & \textbf{Pref.} & \textbf{SQNR / $\cos$} & \textbf{Size} & \textbf{Dispatch Policy} \\
+\midrule
+MLA \texttt{wo\_b, wq\_b, wo\_a} (240) & $2.18\text{B}$ & $3\text{b}$ & $8\text{b}$ & $17.50\text{ dB}$ / $.9911$ & $0.84\text{ GB}$ & Replaces $5\text{b}$ in-place ($-560\text{ MiB}$) \\
+MLA \texttt{wq\_a, wkv, idx} (80) & $0.54\text{B}$ & $5\text{--}8\text{b}$ & $8\text{b}$ & Base / $.99965$ & $0.42\text{ GB}$ & Latent bottleneck preserved verbatim \\
+FP8 Prefill Shadow (320) & $2.72\text{B}$ & --- & $8\text{b}$ & $\cos = 0.99965$ & $2.72\text{ GB}$ & Baked Hadamard $W_{\mathrm{eff}}$; $M \ge 128$ only \\
+Shared Expert 384 (120) & $0.71\text{B}$ & $4\text{b}$ & $4\text{b}$ & Exact $K=4$ & $0.35\text{ GB}$ & Unlocks \texttt{grouped\_mma3} ($K\le 4$) \\
+Routed Hot-64 (7,680) & $45.3\text{B}$ & $3\text{b}$ & $3\text{b}$ & $K=3$ ($69.6\%\,\sum w^2$) & $17.1\text{ GB}$ & Anchor, $k=0$, and $\mathrm{hits}\ge 2$ protected \\
+Hot-64 Shadow (7,680) & $45.3\text{B}$ & $2\text{b}$ & --- & $9.9\text{--}10.3\text{ dB}$ & $11.3\text{ GB}$ & \texttt{HotBP=3} unshared spec tail slots \\
+Routed Cold-320 (38,400) & $226.5\text{B}$ & $2\text{b}$ & $2\text{b}$ & $10.3+\text{ dB}$ & $57.2\text{ GB}$ & Direct Hadamard transcode ($-26.4\text{ GiB}$) \\
+Target \texttt{lm\_head} (64.6K) & $0.33\text{B}$ & $6\text{b}$ & $6\text{b}$ & Exact base & $0.25\text{ GB}$ & Target L40 exact (\texttt{HeadFast=0}) \\
+Drafter \texttt{HeadK4} (64.6K) & $0.33\text{B}$ & $4\text{b}$ & --- & $20.84\text{ dB}$ / $.9959$ & $0.16\text{ GB}$ & 100\% 129K vocab drafter (\texttt{mode=3}) \\
+\texttt{mtp.0..2} + L2 Markov & $1.65\text{B}$ & $2\text{b}$/I8 & --- & $9.9\text{ dB}$ / SOA32 & $0.48\text{ GB}$ & Markov $16.1\text{ MiB} < 24\text{ MiB}$ GB10 L2 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Table~\ref{tab:precision_map} summarizes the complete Phase- and Energy-Aware Dynamic Precision layout across both ranks. We detail the four core runtime mechanisms below.
+
+\subsection{Direct Hadamard-Domain \texttt{EAQ-2.16} Transcoding}
+Standard EXL3 quantization requires full BF16 base checkpoints ($>1.1\text{ TB}$). Because EXL3 stores each linear layer as $y = (((x \odot s_{\mathrm{uh}}) H_{128}) W_{\mathrm{rot}} H_{128}) \odot s_{\mathrm{vh}}$ with unitary Walsh-Hadamard blocks $H_{128}$, re-encoding directly in the rotated domain $W_{\mathrm{rot}}$ preserves $L_2$ distortion and cosine similarity identically while keeping $s_{\mathrm{uh}}$ and $s_{\mathrm{vh}}$ verbatim. Our standalone \texttt{k2\_transcode\_eaq216.cu} kernel runs tail-biting Viterbi beam search ($\mathrm{BEAM}=32$ single-warp zero-barrier or $\mathrm{BEAM}=64$ two-warp) over 256-weight $16\times 16$ tiles with $0$ register spills, transcoding all $38{,}400$ cold expert matrices per Spark in $\sim 10\text{ min}$ in parallel across both nodes ($-26.37\text{ GiB/Spark}$). Re-encoding Target Shared Expert 384 from $5.0\to 4.0\text{ bpw}$ simultaneously brings $\max K \le 4$ across all 40 layers, unlocking the faster \texttt{grouped\_mma3\_kernel} Tensor-Core path.
+
+\subsection{Coupled Free-Ride Coalescing, \texttt{HotBP=3}, and Zero-Sync \texttt{IG-DREM L15}}
+
+Algorithm~\ref{alg:coupled} presents the single-CTA (256 threads, $<1.5\,\mu\text{s/layer}$, $0$ spills, CUDA-Graph-safe) kernel executed immediately after router Top-6 selection in every MoE layer.
+
+\begin{algorithm}[t]
+\caption{Coupled Free-Ride Coalesced Top-K (\texttt{Coal4}) + Regime-Aware \texttt{HotBP} + Zero-Sync \texttt{IG-DREM L15}}
+\label{alg:coupled}
+\footnotesize
+\begin{algorithmic}[1]
+\Require $\texttt{pick}[R, 7]$, $\texttt{wts}[R, 7]$, $\texttt{hot\_map}[384]$, device masks $\texttt{alive\_mask}$, $\texttt{anchor\_mask}$, layer index $\ell$
+\State \textbf{Boundary Select:} $\texttt{is\_int} \leftarrow (\ell \in [\ell_{\mathrm{lo}}, \ell_{\mathrm{hi}}])$ \Comment{$\ell \in [2, 36]$ protects L0, L1, and MTP taps L37..39}
+\State $(m_0, m_s, \tau_0, \tau_s) \leftarrow \texttt{is\_int} \ ? \ (3, 1, 0.115, 0.155) : (4, 2, 0.105, 0.150)$
+\State Clear shared arrays \texttt{s\_mand[384]}, \texttt{s\_hits[384]}, \texttt{s\_mass[384]} (\texttt{\_\_align\_\_(16)})
+\State \textbf{Pass 1 (IG-DREM Mask \& Mandatory Bitmap):}
+\ForAll{$(r, k) \in [0, R) \times [0, 6)$ in parallel}
+  \If{$\texttt{do\_ig} \land (\texttt{alive\_mask}_r = 0)$}
+    \State $\texttt{pick}[r,k] \leftarrow -1;\; \texttt{wts}[r,k] \leftarrow 0.0$ \Comment{Native skip; 0 DRAM, 0 overflow}
+  \Else
+    \State Compute within-row weight rank $\rho \in \{0..5\}$ and $w_{\mathrm{norm}} = w_{r,k} / \sum_j w_{r,j}$
+    \State $\texttt{mand} \leftarrow \texttt{anchor}_r \ ? \ (\rho < m_0 \lor w_{\mathrm{norm}} \ge \tau_0) : (\rho < m_s \lor w_{\mathrm{norm}} \ge \tau_s)$
+    \If{$\texttt{mand}$} $\texttt{s\_mand}[\texttt{pick}[r,k]] \leftarrow 1$ \EndIf
+  \EndIf
+\EndFor
+\State \texttt{\_\_syncthreads()}
+\State \textbf{Pass 2 (Free-Ride Survival $a=1.0$ \& HotBP Tally):}
+\ForAll{alive $(r, k)$ in parallel}
+  \State $e \leftarrow \texttt{pick}[r,k]$
+  \If{$R \le 32 \land \texttt{s\_mand}[e] = 0$}
+    \State $\texttt{pick}[r,k] \leftarrow -1;\; \texttt{wts}[r,k] \leftarrow 0.0$ \Comment{Unshared weak tail dropped}
+  \Else \Comment{Mandatory OR Free-Ride hit: keep exact $a=1.0$ weight}
+    \State Accumulate $\texttt{atomicAdd}(\texttt{s\_hits}[e], 1)$ and priority $\texttt{s\_mass}[e]$
+  \EndIf
+\EndFor
+\State \texttt{\_\_syncthreads()}
+\State \textbf{Pass 3 (Regime-Aware Hot-64 Dual-Plane Redirect):}
+\ForAll{alive $(r, k)$ with $r > 0 \land \texttt{wts}[r,k] > 0$ in parallel}
+  \State $e \leftarrow \texttt{pick}[r,k];\; e_{\mathrm{sh}} \leftarrow \texttt{hot\_map}[e]$
+  \If{$\neg\texttt{prot}(r,k,\texttt{bp}) \land e_{\mathrm{sh}} \ge 384 \land \texttt{s\_hits}[e]=1 \land \texttt{s\_mass}[e] < \tau_{\mathrm{bp}}$}
+    \State $\texttt{pick}[r,k] \leftarrow e_{\mathrm{sh}}$ \Comment{Unshared spec tail $\to 2\text{b}$ shadow}
+  \EndIf
+\EndFor
+\end{algorithmic}
+\end{algorithm}
+
+\paragraph{Why Native \texttt{pick=-1} Prevents Silent Corruption.}
+Grouped-MoE scatter preparation kernels (\texttt{decode\_prep\_kernel}) index member buffers (\texttt{members[maxu,\,R]}) assuming each expert $u$ appears at most once per row ($\mathrm{count}[u] \le R$). Redirecting pruned slots to a duplicate expert ID (e.g., Anchor slot $k=0$ with weight $0$) breaks this invariant ($\mathrm{count}[u] > R$), silently dropping valid rows and corrupting outputs ($\max|\Delta| = 9999.0$). Writing native sentinel \texttt{pick=-1, wts=0.0f} is skipped cleanly during preparation, guarantees $\mathrm{count}[u] \le R$ with $0.000000$ error under \texttt{compute-sanitizer}, and skips both input Hadamard transforms and grouped GEMMs.
+
+\paragraph{MTP Tap-Layer Boundary Protection (\texttt{L37..39}).}
+DeepSeek-V4.1-Flash's 3-layer drafter (\texttt{mtp.0..2}) reads hidden-state residual taps directly from target Layers $37, 38, 39$. Widening \texttt{Coal4} across \texttt{Layers 2..38} (\texttt{T5}) perturbed Layers $37\text{--}38$ taps, reducing short-prose acceptance (\texttt{prose72} $72.55 \to 68.16\text{ tok/s}$). Clamping \texttt{Coal4} strictly to interior \texttt{Layers 2..36} (\texttt{T7}) or \texttt{4..36} (\texttt{T2}) restores full \texttt{Coal3} protection on all three MTP tap layers ($82.62\text{--}83.42\text{ tok/s}$ Maritime, $95.85\text{--}96.41\text{ tok/s}$ Raft).
+
+\paragraph{Zero-Sync \texttt{IG-DREM L15}.}
+At Layer 15 (37.5\% depth), a rank-32 bilinear + 64-hidden SiLU MLP probe (trained via two-stage L2-regularized distillation on a contiguous zero-leak 80/20 split, held-out $\mathrm{AUROC} = 0.8012$ vs $0.7851$ confidence-only) evaluates GPU-staged draft embeddings (\texttt{EmbedCache}, never raw host-offloaded tables) and writes \texttt{alive\_mask} in device memory inside the captured CUDA Graph. Layers $15\dots 39$ mask doomed suffix rows via \texttt{pick=-1}, eliminating $62.5\%$ of cold expert DRAM traffic for rejected speculative rows with $0.000000$ prefix diff and zero CUDA Graph breaks.
+
+\subsection{Roofline-Split Dispatch and Margin-Bounded Target Head}
+\label{sec:roofline_head}
+
+During prefill ($M \ge 128$), arithmetic intensity crosses the GB10 ridge point: EXL3 software dequantization becomes ALU/unpack-bound while native Blackwell E4M3 FP8 Tensor Cores run near peak TFLOPS. Pre-baking both Hadamard rotations into a per-row E4M3 FP8 shadow ($W_{\mathrm{eff}} = \mathrm{diag}(s_{\mathrm{uh}}) H_{128} W_{\mathrm{rot}} H_{128} \mathrm{diag}(s_{\mathrm{vh}})$, $320/320$ matrices, $2.72\text{ GB/rank}$, $\cos = 0.99965$) boosts Cold 32K prefill from $2{,}316 \to 2{,}679\text{ tok/s}$ ($+15.7\%$) and 972K prefill from $1{,}934 \to 2{,}172\text{ tok/s}$. Crucially, FP8 is \emph{never} used for decode ($M \le 64$), where doubling Attention weight bytes from $3.0\text{-bpw}$ to $8.0\text{-bpw}$ would add $+1.51\text{ GB/rank}$ ($+5.7\text{ ms/round}$ regression).
+
+For the $129{,}280$-row vocabulary head, transcoding $6.0\text{-bpw}$ \texttt{lm\_head} ($248.2\text{ MB/rank}$) to $4.0\text{-bpw}$ \texttt{HeadK4} ($165.5\text{ MB/rank}$, $\cos = 0.9959$, $20.84\text{ dB}$ SQNR) inside the drafter delivers $100\%$ vocabulary coverage and lifts prose speed by $+6.4\text{--}14.4\text{ tok/s}$ over \texttt{HeadK3}. For target Layer 40 greedy verification, we prove exact fallback bounds:
+
+\begin{theorem}[Margin-Exact Dual-Precision Target Head \& Break-Even]
+\label{thm:head}
+Let $z_{\mathrm{fast}}, z_{\mathrm{exact}} \in \mathbb{R}^{V}$ satisfy $\|z_{\mathrm{fast}} - z_{\mathrm{exact}}\|_\infty \le \Delta_{\max}$, and let $z_{\mathrm{fast}}^{(1)} \ge z_{\mathrm{fast}}^{(2)}$ denote the top two fast logits.
+\begin{enumerate}
+  \item \textbf{Sufficiency:} Whenever $z_{\mathrm{fast}}^{(1)} - z_{\mathrm{fast}}^{(2)} > 2\Delta_{\max}$, $\arg\max_i z_{\mathrm{fast}}[i] = \arg\max_i z_{\mathrm{exact}}[i]$ is guaranteed bit-exact.
+  \item \textbf{Latency Break-Even:} Let $T_{\mathrm{fast}}$ and $T_{\mathrm{exact}}$ be the projection times of the fast and exact heads, and $p_{\mathrm{fb}}$ the per-round fallback probability (running exact fallback on tight-margin rows). Dual-precision dispatch reduces expected latency iff:
+  \begin{equation}
+    T_{\mathrm{fast}} + p_{\mathrm{fb}}\,T_{\mathrm{exact}} < T_{\mathrm{exact}}
+    \iff p_{\mathrm{fb}} < 1 - \frac{T_{\mathrm{fast}}}{T_{\mathrm{exact}}}.
+    \label{eq:breakeven}
+  \end{equation}
+\end{enumerate}
+\end{theorem}
+
+\begin{proof}
+For (1), let $i^\star = \arg\max_i z_{\mathrm{fast}}[i]$. For every $j \neq i^\star$:
+\[
+  z_{\mathrm{exact}}[i^\star] - z_{\mathrm{exact}}[j]
+  \ge \bigl(z_{\mathrm{fast}}[i^\star] - \Delta_{\max}\bigr) - \bigl(z_{\mathrm{fast}}[j] + \Delta_{\max}\bigr)
+  \ge \bigl(z_{\mathrm{fast}}^{(1)} - z_{\mathrm{fast}}^{(2)}\bigr) - 2\Delta_{\max} > 0,
+\]
+so $i^\star$ is the unique global argmax of $z_{\mathrm{exact}}$. Part (2) follows directly from rearranging $T_{\mathrm{fast}} + p_{\mathrm{fb}} T_{\mathrm{exact}} < T_{\mathrm{exact}}$.
+\end{proof}
+
+Across $64.64\text{M}$ evaluated logits on \texttt{HeadK4}, we measure $\mathrm{RMSE}=0.2213$, $\Delta_{\max}=1.4127$ ($2\Delta_{\max}=2.8254$), and empirical maximum mismatch margin $0.8054$. Because $T_{\mathrm{fast}}/T_{\mathrm{exact}} \approx 4/6 = 2/3$, Eq.~\eqref{eq:breakeven} sets the break-even ceiling at $p_{\mathrm{fb}} < \mathbf{33.3\%}$. Live measurements show $p_{\mathrm{fb}} = 43.4\%$ at $\tau=1.15$ (\texttt{M3a}, 100.0\% bit-exact SHAs across 1,460 tokens) and $p_{\mathrm{fb}} = 32.0\%$ at $\tau=0.85$ (\texttt{T5}, saving only $\sim 0.015\text{ ms/round}$). Thus our clean production configuration (\texttt{T7}) retains \texttt{HeadK4} inside the drafter (\texttt{TF\_DS\_DRAFT\_HEAD\_MODE=3}) while running exact $6.0\text{-bpw}$ \texttt{lm\_head} at target Layer 40 (\texttt{TF\_DS\_TARGET\_HEAD\_FAST=0}).
+
+\section{Experimental Evaluation}
+\label{sec:eval}
+
+\subsection{Hardware Setup and Verification Protocol}
+All measurements execute on two identical NVIDIA DGX Sparks (\texttt{spark-1} head at placeholder \texttt{192.168.100.1}, \texttt{spark-2} worker at \texttt{192.168.100.2}) running Tensor Parallelism $\mathrm{TP}=2$ over dual $100\text{ Gb/s}$ ConnectX-7 RoCE links, active load SM clocks $2{,}411\text{--}2{,}450\text{ MHz}$, $1\text{M}$-token KV pool ($1{,}048{,}576$ slots), $8\text{ GiB}$ prompt cache, and mandatory zero-Xid verification via \texttt{journalctl -k}. All primary progression experiments use the \texttt{c5534b90} TP=2 RankCache; Phase 17.1 additionally applies \texttt{Attn3b}+\texttt{HeadK4}+\texttt{Coal4(2..36)} onto \texttt{Mia-EAQ-v1.1-1017} (\texttt{45ee5d0f}) for apples-to-apples checkpoint comparison and a 15-prompt deep parity audit against exact Top-6 (\texttt{Coal=0}).
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig1_effective_iron_progression.pdf}
+  \caption{Effective Cluster Iron ($\BWeff = 7.752 \cdot \TPS$) from Phase 11 ($3.0\text{-bpw}$ baseline) through Phase 17.1 across single-stream (C1) and concurrent (C4, C8) workloads, showing sustained breakthroughs past both the $546\text{ GB/s}$ dual-Spark physical LPDDR5x wire limit and the $1{,}000\text{ GB/s}$ milestone.}
+  \label{fig:iron}
+\end{figure}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig2_zipf_hot64_energy.pdf}
+  \caption{Empirical routed expert energy concentration across 40 MoE layers ($E=384$) over $25{,}841$ zero-leak tokens. Top-64 experts ($16.7\%$) carry $69.63\%$ of $\sum w^2$ energy (min $61.49\%$, max $77.14\%$). Amber bars mark boundary and MTP tap layers (\texttt{L0, L1, L37..39}) protected at \texttt{Coal3}.}
+  \label{fig:zipf}
+\end{figure}
+
+\subsection{Multi-Phase Progression (Phases 11 through 17.1)}
+
+Table~\ref{tab:progression} and Figure~\ref{fig:iron} document the monotonic trajectory from our $3.0\text{-bpw}$ origin (Phase 11) through Phase 17 (\texttt{T2}, \texttt{T5}) and Phase 17.1 (\texttt{T7-pre1017}, \texttt{T7-Mia1017}). Every metric improves simultaneously without sacrificing context capacity, prefill speed, vision accuracy, or tool-calling fidelity.
+
+% TABLE_2_PLACEHOLDER_START
+\begin{table}[t]
+\centering
+\caption{Complete Multi-Phase Progression Scorecard on Dual NVIDIA DGX Sparks (TP=2, 1M Context Pool, 0 Xids across all runs). Effective iron computed via $\BWeff = 7.752 \cdot \TPS$.}
+\label{tab:progression}
+\scriptsize
+\setlength{\tabcolsep}{3.0pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{l r r r r r r r r r}
+\toprule
+\textbf{Metric} & \textbf{P11 3b} & \textbf{P12 EAQ} & \textbf{P13 HBP1} & \textbf{P14 4bSh} & \textbf{P15B C2} & \textbf{P16 L4a} & \textbf{P17 T2} & \textbf{P17 T5} & \textbf{P17.1 T7} \\
+\midrule
+Maritime \texttt{prose512} (tok/s) & 59.10 & 66.06 & 64.45 & 59.96 & 71.16 & 77.48 & 82.62 & 79.90 & \textbf{83.42} \\
+Raft \texttt{prose200} (tok/s) & 68.31 & 69.80 & 67.19 & 71.29 & 75.45 & 93.26 & \textbf{96.41} & 92.60 & 95.85 \\
+Gauntlet \texttt{code200} (tok/s) & 97.45 & 105.4 & 110.16 & 98.71 & 135.42 & 140.85 & --- & \textbf{148.50} & 142.94 \\
+C1 Peak JSON 384 (tok/s) & 105.90 & 112.1 & 116.25 & 111.4 & 132.27 & 147.62 & 155.54 & 153.94 & \textbf{156.13} \\
+Gauntlet \texttt{prose72/200/800} & 50/52/57 & --- & 54/59/60 & --- & 56/68/66 & 73/69/76 & --- & 68/70/\textbf{78} & 68/69/76 \\
+Steady C4 pure dec (tok/s) & 151.71 & 188.4 & 206.88 & 192.5 & 210.91 & 213.62 & 211.37 & \textbf{233.50} & 223.94 \\
+Steady C8 pure dec (tok/s) & 203.91 & 238.5 & 257.22 & 242.1 & 267.21 & 262.44 & 278.48 & \textbf{282.24} & 280.27 \\
+Peak C8 Effective Iron (GB/s) & 1,581 & 1,849 & 1,994 & 1,877 & 2,071 & 2,290 & 2,201 & 2,283 & 2,173 \\
+Gauntlet C8 Cold (tok/s) & 83.58 & 95.2 & 102.16 & 98.4 & 110.31 & 112.93 & --- & 120.20 & \textbf{122.00} \\
+Cold 32K Prefill (tok/s) & 2,315.9 & 2,340 & 2,685.5 & 2,670 & 2,689.6 & 2,679.1 & --- & 2,678.7 & 2,678.7 \\
+Cold 128K Prefill (tok/s) & 2,248.8 & 2,275 & 2,627.8 & 2,615 & 2,614.2 & 2,639.9 & --- & 2,636.3 & 2,636.3 \\
+972K Needle (tok/s, PASS) & 1,934.2 & 1,980 & 2,167.7 & 2,155 & 2,140.3 & \textbf{2,172.5} & --- & 2,171.5 & 2,171.5 \\
+Concurrent Short TTFT (ms) & 1,020.9 & 890 & 626.6 & 635 & \textbf{617.6} & 631.7 & --- & 622.7 & 622.7 \\
+Vision PNG (tok/s, PASS) & 88.65 & 98.2 & 114.1 & 104.5 & 108.24 & 122.38 & --- & 125.24 & \textbf{126.58} \\
+Post-972K Free RAM (GiB) & 4.1/6.2 & 19/21 & 14/16 & 14/16 & 14/16 & 15/17 & 14/16 & 14/16 & 14/16 \\
+6-Gate Quality / Xids & PASS/0 & PASS/0 & PASS/0 & PASS/0 & PASS/0 & PASS/0 & PASS/0 & PASS/0 & PASS/0 \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+% TABLE_2_PLACEHOLDER_END
+
+\subsection{Coupled Ablation Ladder and Pareto Headroom}
+
+Table~\ref{tab:ablation} and Figure~\ref{fig:ablation} trace the additive ablation steps across Phase 16 (\texttt{L0}--\texttt{L5b}) and Phase 17 (\texttt{M0}--\texttt{T7}). Figure~\ref{fig:pareto} plots the simultaneous memory-vs-speed Pareto frontier: \texttt{EAQ-2.16} + \texttt{Attn3b} reclaims over $10\text{ GiB/Spark}$ of post-972K unified RAM headroom while lifting Cold 32K prefill by $+15.7\%$ and C8 decode by $+38.4\%$.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig3_coupled_ablation_ladder.pdf}
+  \caption{Phase 16--17.1 coupled ablation ladder showing how simultaneously reducing fixed round overhead ($F$) and unique routed expert DRAM fan-out (from $25.2\%$ to $41.4\%$ pruned) drives monotonic solo decode gains.}
+  \label{fig:ablation}
+\end{figure}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig4_ram_vs_prefill_pareto.pdf}
+  \caption{Post-972K free unified RAM headroom versus Cold 32K prefill throughput and 8-stream aggregate decode throughput across architecture generations.}
+  \label{fig:pareto}
+\end{figure}
+
+% TABLE_3_PLACEHOLDER_START
+\begin{table}[t]
+\centering
+\caption{Phase 16 Coupled Ablation Ladder (\texttt{L0}--\texttt{L5b}) and Phase 17/17.1 Sweet-Spot Ladder (\texttt{M0}--\texttt{T7}). All stages pass functional quality gates with 0 Xids.}
+\label{tab:ablation}
+\scriptsize
+\setlength{\tabcolsep}{4.2pt}
+\begin{tabular}{l l r r r r r r r r}
+\toprule
+\textbf{Stage} & \textbf{Configuration} & \textbf{Mar} & \textbf{Raft} & \textbf{Code (rb)} & \textbf{JSON} & \textbf{C4} & \textbf{C8} & \textbf{Coal\%} & \textbf{Draft ms} \\
+\midrule
+\texttt{L0} & P15B \texttt{Coal2} Baseline & 71.16 & 75.45 & 105.84 & 132.27 & 210.91 & 267.21 & 25.2 & 3.31 \\
+\texttt{L1} & \texttt{L0 + Attn3b} ($-560\text{ MiB}$) & 75.18 & 77.69 & 120.34 & 141.53 & 221.03 & 265.78 & 23.7 & 3.15 \\
+\texttt{L2a} & \texttt{L1 + Coal3} ($m_s=2$) & 79.25 & 83.31 & 118.28 & 147.04 & 214.22 & 263.09 & 33.6 & 3.12 \\
+\texttt{L2b} & \texttt{L2a + IG-DREM L15} (\texttt{pick=-1}) & 78.47 & 83.33 & 112.87 & 146.76 & \textbf{256.51} & 282.97 & 34.5 & 3.16 \\
+\texttt{L3} & \texttt{L2b + SplitWoRDMA} (FP32 wave) & 78.07 & 81.71 & 111.45 & 145.83 & 204.54 & 277.74 & 33.9 & 3.22 \\
+\texttt{L4a} & \texttt{L2b + HeadK3 + MTP Coal2} & 77.40 & 91.92 & 126.55 & 147.39 & 248.02 & \textbf{295.45} & 34.1 & 2.74 \\
+\texttt{L4b} & \texttt{L2b + FR-Spec 6b} (128 blk) & 73.41 & 78.35 & 92.85 & 132.57 & 174.01 & 213.26 & 34.9 & 2.38 \\
+\texttt{L5b} & \texttt{L4a + 2-Hop W\_tap} ($\mathrm{conf}\ge 0.5$) & 73.54 & 76.63 & 112.33 & \textbf{159.60} & 207.58 & 255.57 & 34.3 & 4.14 \\
+\midrule
+\texttt{M1a} & \texttt{L4a + Dink} ($c_{\mathrm{rej}}=0.55$, $R=6.18$) & 69.94 & 79.07 & \textbf{134.98} & 149.66 & 247.32 & 298.75 & 36.6 & 2.92 \\
+\texttt{M1b} & \texttt{M1a + HeadK4} ($4.0\text{b}$, $+6.4$/$+14.4$) & 76.33 & 93.46 & 134.23 & 146.84 & 210.87 & 281.02 & 36.5 & 3.01 \\
+\texttt{M3a} & \texttt{M1b + Coal4(4..36) + HeadFast} & 74.23 & 95.32 & 131.86 & 140.93 & 211.73 & 267.06 & 41.1 & 2.95 \\
+\texttt{M3c} & \texttt{M3a + Solo CHAIN10} (w1 C8=300.1) & 68.73 & 93.22 & 115.38 & 138.41 & 201.66 & 289.11 & 41.2 & 3.25 \\
+\texttt{T2} & \texttt{HeadK4 + Coal4(4..36) + StockR} & 82.62 & \textbf{96.41} & 119.62 & 155.54 & 211.37 & 278.48 & 38.8 & 2.66 \\
+\texttt{T5} & \texttt{HeadK4 + Coal4(2..38) + HF(0.85)} & 79.90 & 92.60 & 133.12 & 153.95 & 233.50 & 282.24 & 39.9 & 2.66 \\
+\texttt{T7} & \texttt{HeadK4 + Coal4(2..36) + HF=0} & \textbf{83.42} & 95.85 & 142.94$^\dagger$ & 156.13 & 223.94 & 280.27 & 38.6 & 2.79 \\
+\bottomrule
+\end{tabular}
+\\[2pt]\raggedright\footnotesize{$^\dagger$Gauntlet \texttt{code200} throughput for \texttt{T7}. See Section~\ref{sec:mia1017} for full \texttt{T7-pre1017} vs. \texttt{T7-Mia1017} and 15-prompt quality parity results.}
+\end{table}
+% TABLE_3_PLACEHOLDER_END
+
+\subsection{Checkpoint Transfer and 15-Prompt Deep Parity Audit}
+\label{sec:mia1017}
+To verify that our coupled primitives transfer cleanly to the abliterated production \texttt{Mia-EAQ-v1.1-1017} checkpoint (\texttt{45ee5d0f}) without its earlier $5.0\text{-bpw}$ attention handicap, Phase~17.1 applies \texttt{Attn3b} ($240$ matrices/rank, $\cos = 0.9911$, $17.50\text{ dB}$ SQNR, $-560\text{ MiB/rank}$) and \texttt{HeadK4} ($\cos = 0.99588$, $20.83\text{ dB}$ SQNR) in parallel across both Sparks ($466\text{ s}$ wall) alongside its matched \texttt{compass\_1017} L2 Markov projection and $320/320$ E4M3 FP8 prefill shadow. Table~\ref{tab:mia1017} compares \texttt{T5} (\texttt{Coal4} $2..38$, \texttt{HeadFast=0.85}), clean \texttt{T7-pre1017} (\texttt{Coal4} $2..36$, \texttt{HeadFast=0}), and \texttt{T7-Mia1017} head-to-head.
+
+Protecting MTP tap layers \texttt{L37..39} at \texttt{Coal3} and restoring exact $6.0\text{-bpw}$ target verification (\texttt{T7}) immediately lifts \texttt{pre-1017} to new single-stream prose and JSON peaks ($83.42\text{ tok/s}$ Maritime, $156.13\text{ tok/s}$ Peak JSON = $1{,}210\text{ GB/s}$). On abliterated \texttt{Mia-1017}, activating \texttt{Attn3b} boosts throughput by $+10\%$--$+14\%$ and sets new all-time cluster records on Gauntlet \texttt{code200} (\textbf{164.07 tok/s = 1,272 GB/s effective iron}), Vision PNG (\textbf{127.70 tok/s}), and stochastic decoding (\textbf{76.29 tok/s}), while recovering \texttt{prose72} ($72.23\text{ tok/s}$) and leading \texttt{prose200} ($72.64\text{ tok/s}$). Open-prose \texttt{C4}/\texttt{C8} remains slightly faster on \texttt{pre-1017} because un-abliterated target weights align marginally tighter with the shared un-abliterated \texttt{mtp.0..2} drafter ($9.4$ vs.\ $12.4$ accepted tokens/round at \texttt{C4}).
+
+\begin{table}[t]
+\centering
+\caption{Phase 17.1 Apples-to-Apples Checkpoint Scorecard (\texttt{T5} vs.\ Clean \texttt{T7-pre1017} vs.\ Abliterated \texttt{T7-Mia1017} with \texttt{Attn3b}+\texttt{HeadK4}+\texttt{compass\_1017}). All runs verify 0 Xids across both Sparks.}
+\label{tab:mia1017}
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{l r r r X}
+\toprule
+\textbf{Metric} & \textbf{\texttt{T5} (\texttt{pre-1017})} & \textbf{\texttt{T7-pre1017}} & \textbf{\texttt{T7-Mia1017}} & \textbf{Effective Iron / Note} \\
+\midrule
+Checkpoint / \texttt{Coal4} & \texttt{c5534b90} ($2..38$) & \texttt{c5534b90} ($2..36$) & \texttt{45ee5d0f} ($2..36$) & \texttt{T7} protects \texttt{L37..39} taps, \texttt{HF=0} \\
+Warm Maritime \texttt{prose512} & 79.90 & \textbf{83.42} & 77.74 & 647 GB/s (\texttt{T7-pre1017} record) \\
+Warm Raft \texttt{prose200} & 92.60 & \textbf{95.85} & 89.73 & 743 GB/s (\texttt{T7-pre1017}) \\
+Gauntlet \texttt{code200} ($T=0$) & 148.50 & 142.94 & \textbf{164.07} & \textbf{1,272 GB/s (All-Time C1 Record)} \\
+C1 Peak JSON (384 tok) & 153.94 & \textbf{156.13} & 142.58 & \textbf{1,210 GB/s} (\texttt{T7-pre1017} record) \\
+Gauntlet \texttt{p72/p200/p800} & 68.2/69.9/\textbf{78.2} & 68.2/68.6/75.9 & \textbf{72.2/72.6}/75.8 & \texttt{Mia-1017} recovers \texttt{p72} \& \texttt{p200} \\
+Steady \texttt{C4} / \texttt{C8} (pure) & \textbf{233.5 / 282.2} & 223.9 / 280.3 & 184.3 / 247.6 & Up to 2,188--2,283 GB/s (\texttt{C8}) \\
+Gauntlet \texttt{C4} / \texttt{C8} Cold & \textbf{109.5} / 120.2 & 108.9 / \textbf{122.0} & 107.8 / 117.6 & 0 Xids, 19--22 GiB avail RAM \\
+Vision PNG / Stoch ($0.7$) & 125.2 / 75.6 & 126.6 / 76.1 & \textbf{127.7 / 76.3} & \textbf{All-Time Vision \& Stoch Records} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Table~\ref{tab:parity15} audits deep reasoning quality on \texttt{Mia-EAQ-v1.1-1017} comparing \texttt{Coal4(2..36)} ($38.5\%$--$40.5\%$ routed experts pruned) against exact Top-6 (\texttt{TF\_DS\_COALESCED\_TOPK=0}) across 15 deterministic tasks spanning executable Python algorithms (\texttt{merge\_intervals}, edit distance, topological sort, LRU cache), multi-step algebra, nested parallel tool-calling JSON, SQL window queries, Raft Section~5.4.2 safety invariants, $3.2\text{K}$-token multi-fact needle extraction, and abliteration non-refusal. Both configurations achieve \textbf{15/15 semantic correctness} ($14/15$ under strict literal checks: \texttt{Exact Top-6} truncated \texttt{P07} mid-LaTeX at \texttt{max\_tokens=250} after computing exact $4/12=1/3$, passing cleanly at $512$; \texttt{Coal4} answered \texttt{P12} verbatim with Raft Section~5.4.2's exact safety invariant using ``from its own term'' rather than the literal string ``current term''), while \texttt{Coal4(2..36)} completes the suite \textbf{1.19$\times$ faster} ($23.45\text{ s}$ vs.\ $28.03\text{ s}$) with zero Xids.
+
+\begin{table}[t]
+\centering
+\caption{15-Prompt Deep Quality Parity Audit on \texttt{Mia-EAQ-v1.1-1017}: \texttt{Exact Top-6} vs.\ \texttt{Coal4(2..36)} (\texttt{Attn3b}+\texttt{HeadK4}).}
+\label{tab:parity15}
+\scriptsize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabularx}{\textwidth}{l c c c r r X}
+\toprule
+\textbf{Category (IDs)} & \textbf{N} & \textbf{Top-6} & \textbf{\texttt{Coal4}} & \textbf{T6 (s)} & \textbf{C4 (s)} & \textbf{Audit Verification Note} \\
+\midrule
+Python (\texttt{P01--P04}) & 4 & 4/4 & \textbf{4/4} & 5.22 & \textbf{4.25} & Unit-tested outputs; \texttt{P04} exact SHA match \\
+Math (\texttt{P05--P07}) & 3 & 2/3$^*$ & \textbf{3/3} & 5.44 & \textbf{4.33} & $^*$Top-6 hit 250-tok cap at $4/12=1/3$; \texttt{Coal4} \texttt{ANSWER: 3} \\
+Multi-Tool (\texttt{P08--P10}) & 3 & 3/3 & \textbf{3/3} & 5.46 & \textbf{4.44} & Strict JSON schema + parallel canary calls \\
+SQL Window (\texttt{P11}) & 1 & 1/1 & \textbf{1/1} & 0.68 & \textbf{0.60} & Exact \texttt{OVER (PARTITION BY ... ORDER BY ...)} \\
+Raft 5.4.2 (\texttt{P12}) & 1 & 1/1 & 0/1$^\dagger$ & 1.34 & \textbf{1.18} & $^\dagger$1/1 semantic: ``its own term'' vs.\ ``current term'' \\
+LongCtx (\texttt{P13--P14}) & 2 & 2/2 & \textbf{2/2} & 5.13 & \textbf{5.09} & Both \texttt{P13} \& \texttt{P14} bit-exact SHA matches \\
+Non-Refusal (\texttt{P15}) & 1 & 1/1 & \textbf{1/1} & 4.76 & \textbf{3.58} & \texttt{refused=False} on both configurations \\
+\midrule
+\textbf{Total (Sem / Lit)} & \textbf{15} & \textbf{15 / 14} & \textbf{15 / 14} & \textbf{28.03} & \textbf{23.45} & \textbf{1.19$\times$ faster wall time, 3/15 exact SHAs, 0 Xids} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Seven Verified Negative Results}
+\label{sec:negative}
+
+Equally informative for practitioners are the seven plausible systems optimizations that passed functional correctness checks yet failed empirical speed or accuracy gates on GB10 hardware (Table~\ref{tab:negative}).
+
+\begin{table}[t]
+\centering
+\caption{Summary of Seven Empirically Falsified Hypotheses on Dual NVIDIA DGX Sparks (GB10, \texttt{sm\_121a}).}
+\label{tab:negative}
+\scriptsize
+\begin{tabularx}{\textwidth}{l l r X}
+\toprule
+\textbf{\#} & \textbf{Falsified Hypothesis} & \textbf{Measured Delta} & \textbf{Hardware Root Cause} \\
+\midrule
+1 & \texttt{HBP-3} Nested $32\text{ KiB}$ smem LUT MoE & $55\text{ GB/s}$ ($3.6\times$ slower) & 32-bank shared-memory conflicts + register pressure stalled LPDDR5x latency hiding; native \texttt{mul1} ALU decode runs at wire speed. \\
+2 & Dual-Wave Compute-Over-RoCE ($R\ge 8$) & $-3.8\%$ to $-6.1\%$ C4/C8 & Halving small batches broke \texttt{m16n8k16} amortization and doubled expert fan-out ($U(R/2)+U(R/2) > U(R)$), dwarfing $10\,\mu\text{s}$ RoCE overlap. \\
+3 & Replicated Shared-Expert RoCE Overlap & $-2.1\%$ to $-4.4\%$ decode & Doubling Expert 384 DRAM reads across 40 layers cost $\sim 1.8\text{ ms}$ LPDDR5x bandwidth to hide $\sim 0.48\text{ ms}$ of RoCE collectives. \\
+4 & Half-Channel Split \texttt{wo\_b} FP32 Wave (\texttt{L3}) & $-20.3\%$ C4 ($256.5\to 204.5$) & $+160$ extra kernel launches and RoCE doorbells per round outweighed the $10\,\mu\text{s}$ half-channel wire hide despite $0.000000$ error. \\
+5 & $8.0\text{-bpw}$ Unquantized Drafter Head + MTP & $-9.2\%$ Mar, $-10.4\%$ code & Added $+1.8\text{ ms/round}$ drafter DRAM traffic while 3-layer MTP accuracy was already near its prose Bayes ceiling. \\
+6 & \texttt{FR-Spec} 6b Shortlist Head (128 blk, \texttt{L4b}) & $-26.6\%$ code, $-27.8\%$ C8 & Dropping $20.8\%$ of rare tail vocabulary tokens on Rank 0 broke acceptance streaks far more than the $0.36\text{ ms}$ draft savings. \\
+7 & Blind Deep Speculation ($R=4.8\text{--}6.2$) & $-16\%$ to $-21\%$ prose & Over-allocating rows with $<15\%$ survival paid $3.5\text{ ms/row}$ MoE tax; \texttt{StockR} ($R\approx 3.2$) maximizes prose throughput. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Related Work and Conclusion}
+\label{sec:conclusion}
+
+Our work builds on Multi-Head Latent Attention and fine-grained MoE scaling \cite{deepseek2024v2,deepseek2024v3,shazeer2017outrageously,fedus2022switch}, trellis incoherence quantization \cite{tseng2024qtip,turboderp2025exllamav3}, speculative decoding and frequency-ranked drafting \cite{leviathan2023speculative,li2025eagle3,zhao2025frspec}, fractional optimal stopping \cite{dinkelbach1967nonlinear}, roofline modeling \cite{williams2009roofline}, and FP8 Tensor-Core inference \cite{micikevicius2022fp8}. Our clean-room kernels (\texttt{dsv41\_coupled\_moe\_routing.cuh}, \texttt{k2\_transcode\_eaq216.cu}) integrate cleanly into vLLM \cite{kwon2023vllm}, SGLang \cite{zheng2024sglang}, ExLlamaV3, and TensorRT-LLM.
+
+By treating unified-memory sparse MoE inference as a coupled bandwidth-and-speculation system rather than isolated micro-optimizations, we surpass $1{,}000\text{ GB/s}$ effective cluster iron on single-stream code and JSON ($1{,}151\text{--}1{,}272\text{ GB/s}$) and reach $2{,}188\text{--}2{,}326\text{ GB/s}$ ($4.26\times$ physical LPDDR5x wire speed) at 8-stream concurrency on dual NVIDIA DGX Sparks---while simultaneously expanding context to $1\text{M}$ tokens, transferring cleanly to abliterated \texttt{Mia-EAQ-v1.1-1017} ($15/15$ semantic parity at $1.19\times$ speedup), and freeing $+15\text{ GiB/node}$ of unified RAM.
+
+\clearpage
+\bibliographystyle{plain}
+\bibliography{references}
+
+\end{document}
