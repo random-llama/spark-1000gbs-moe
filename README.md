@@ -1,6 +1,9 @@
 # Breaking the LPDDR5x Memory Wall on 552B Sparse MoEs (`spark-1000gbs-moe`)
 
-**Coupled Roofline-Split Precision, Dual-Plane SASS Speculation, and Free-Ride Expert Coalescing on Dual NVIDIA DGX Sparks**
+**BeastLlama v2 (Phase 17.1) · Built by Robert Hattala ([@Beast_Llama_](https://x.com/Beast_Llama_) / [Random Llama Software, LLC](https://randomllama.dev))**  
+*Coupled Roofline-Split Precision, Dual-Plane SASS Speculation, and Free-Ride Expert Coalescing on Dual NVIDIA DGX Sparks*
+
+> **Which repo is this?** This is the **research paper + CUDA kernels** repo (covering both `pre-1017` and `Mia-1017` checkpoints). Just want to run it on 2x DGX Sparks in 3 commands? Use the companion **[Turnkey 2x Spark Recipe (`dgx-spark-dsv41-1000gbs-recipe`)](https://github.com/random-llama/dgx-spark-dsv41-1000gbs-recipe)**.
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Paper PDF](https://img.shields.io/badge/Paper-main.pdf-b31b1b.svg)](paper/main.pdf)
