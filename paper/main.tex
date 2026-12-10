@@ -38,11 +38,11 @@
 Coupled Roofline-Split Precision, Dual-Plane SASS Speculation, and Free-Ride Expert Coalescing on Dual NVIDIA DGX Sparks}}
 
 \author{
-  \textbf{Robert Hattala}\\
+  \textbf{Robert Hattala} (\href{https://orcid.org/0009-0000-3459-3295}{ORCID: 0009-0000-3459-3295})\\
   Random Llama Software, LLC (\href{https://randomllama.dev}{randomllama.dev})
 }
 
-\date{December 2026}
+\date{December 2026 \quad|\quad DOI: \href{https://doi.org/10.5281/zenodo.25069232}{\texttt{10.5281/zenodo.25069232}}}
 
 \begin{document}
 \maketitle
@@ -440,7 +440,7 @@ Vision PNG / Stoch ($0.7$) & 125.2 / 75.6 & 126.6 / 76.1 & \textbf{127.7 / 76.3}
 \end{tabularx}
 \end{table}
 
-Table~\ref{tab:parity15} audits deep reasoning quality on \texttt{Mia-EAQ-v1.1-1017} comparing \texttt{Coal4(2..36)} ($38.5\%$--$40.5\%$ routed experts pruned) against exact Top-6 (\texttt{TF\_DS\_COALESCED\_TOPK=0}) across 15 deterministic tasks spanning executable Python algorithms (\texttt{merge\_intervals}, edit distance, topological sort, LRU cache), multi-step algebra, nested parallel tool-calling JSON, SQL window queries, Raft Section~5.4.2 safety invariants, $3.2\text{K}$-token multi-fact needle extraction, and abliteration non-refusal. Both configurations achieve \textbf{15/15 semantic correctness} ($14/15$ under strict literal checks: \texttt{Exact Top-6} truncated \texttt{P07} mid-LaTeX at \texttt{max\_tokens=250} after computing exact $4/12=1/3$, passing cleanly at $512$; \texttt{Coal4} answered \texttt{P12} verbatim with Raft Section~5.4.2's exact safety invariant using ``from its own term'' rather than the literal string ``current term''), while \texttt{Coal4(2..36)} completes the suite \textbf{1.19$\times$ faster} ($23.45\text{ s}$ vs.\ $28.03\text{ s}$) with zero Xids.
+Table~\ref{tab:mia1017} compares both checkpoints side by side under identical TP=2 hardware. Notably, \texttt{Mia-EAQ-v1.1-1017} preserves the sparse-attention indexer path at source \texttt{BF16} precision across the eight indexer layers ($2, 8, 14, 20, 24, 28, 32, 36$), trading modest multi-stream \texttt{C4}/\texttt{C8} DRAM bandwidth for stronger single-stream coding draft acceptance (\textbf{164.07 tok/s}, $1{,}272\text{ GB/s}$ effective iron) and Vision/stochastic peaks, whereas canonical \texttt{c5534b90} maximizes long prose (\textbf{83.42--96.41 tok/s}), JSON (\textbf{156.13 tok/s}), and steady \texttt{C4}/\texttt{C8} concurrency (\textbf{223.9--282.2 tok/s}). Table~\ref{tab:parity15} audits deep reasoning quality on \texttt{Mia-EAQ-v1.1-1017} comparing \texttt{Coal4(2..36)} ($38.5\%$--$40.5\%$ routed experts pruned) against exact Top-6 (\texttt{TF\_DS\_COALESCED\_TOPK=0}) across 15 deterministic tasks spanning executable Python algorithms (\texttt{merge\_intervals}, edit distance, topological sort, LRU cache), multi-step algebra, nested parallel tool-calling JSON, SQL window queries, Raft Section~5.4.2 safety invariants, $3.2\text{K}$-token multi-fact needle extraction, and abliteration non-refusal. Both configurations achieve \textbf{15/15 semantic correctness} ($14/15$ under strict literal checks: \texttt{Exact Top-6} truncated \texttt{P07} mid-LaTeX at \texttt{max\_tokens=250} after computing exact $4/12=1/3$, passing cleanly at $512$; \texttt{Coal4} answered \texttt{P12} verbatim with Raft Section~5.4.2's exact safety invariant using ``from its own term'' rather than the literal string ``current term''), while \texttt{Coal4(2..36)} completes the suite \textbf{1.19$\times$ faster} ($23.45\text{ s}$ vs.\ $28.03\text{ s}$) with zero Xids.
 
 \begin{table}[t]
 \centering
@@ -464,6 +464,25 @@ Non-Refusal (\texttt{P15}) & 1 & 1/1 & \textbf{1/1} & 4.76 & \textbf{3.58} & \te
 \bottomrule
 \end{tabularx}
 \end{table}
+
+\begin{table}[t]
+\centering
+\caption{Independent Ed25519-Signed Verification on \href{https://receiptbench.dev}{ReceiptBench} (\texttt{spark-2x} \texttt{TP2}, \texttt{EAQ-2.16bpw}, \texttt{mtp}, 28/28 \texttt{Harness-valid} checks, 3$\times$45\,s anti-cache $T=1.0$ repeats + client retokenization + \texttt{tool-eval-bench} Hard Mode, 0 errors, 0 kernel Xids).}
+\label{tab:receiptbench}
+\scriptsize
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{l l r r r r r r}
+\toprule
+\textbf{Profile (HF Commit)} & \textbf{Signed Run} & \textbf{C1 Draft} & \textbf{C1 Adv} & \textbf{C4 Agg} & \textbf{C8 Agg} & \textbf{TTFT} & \textbf{Tool-Eval (Off / On)} \\
+\midrule
+\texttt{T7-pre1017} (\texttt{c5534b90}) & \href{https://receiptbench.dev/run/c849587b-a8e8-435c-9eb6-d2122078442e}{\texttt{c849587b}} & \textbf{88.38} & \textbf{72.55} & 156.86 & 193.20 & \textbf{323\,ms} & \textbf{87.0\%} (87.0 / 81.0) \\
+\texttt{T7-Mia1017} (\texttt{aee640e2}) & \href{https://receiptbench.dev/run/bcaa79a4-d745-4582-9a17-88d3e8607397}{\texttt{bcaa79a4}} & 84.40 & 69.95 & \textbf{158.04} & \textbf{193.32} & 328\,ms & 82.0\% (82.0 / 81.0) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Independent Ed25519-Signed Verification.}
+To complement deterministic micro-benchmarks with tamper-evident sustained telemetry, both profiles were executed end-to-end under the pinned \texttt{receiptbench} v0.1 harness (\texttt{sparklab} \texttt{b0b2f3c} at $T=1.0$ with anti-cache random nonces, 3$\times$45\,s repeats, client-side retokenization, and \texttt{tool-eval-bench} \texttt{6ba05b8} Hard Mode with thinking both disabled and enabled). Table~\ref{tab:receiptbench} reports both \texttt{Harness-valid} (28/28 checks) receipts; live side-by-side inspection is archived at \href{https://receiptbench.dev/compare?a=c849587b-a8e8-435c-9eb6-d2122078442e&b=bcaa79a4-d745-4582-9a17-88d3e8607397}{\texttt{receiptbench.dev/compare}}. Notably, under sustained anti-cache multi-stream traffic, \texttt{T7-Mia1017} matches or slightly edges \texttt{T7-pre1017} at C4/C8 ($158.04/193.32$ vs.\ $156.86/193.20\text{ tok/s}$), while \texttt{T7-pre1017} leads C1 draftable ($88.38$ vs.\ $84.40\text{ tok/s}$) and Hard Mode tool-calling without thinking ($87.0\%$ vs.\ $82.0\%$, both $81.0\%$ with thinking enabled), all with $<0.2\%$ C1 repeat spread, 0 request errors, and 0 kernel Xids.
 
 \section{Seven Verified Negative Results}
 \label{sec:negative}
@@ -498,7 +517,13 @@ Our work builds on Multi-Head Latent Attention and fine-grained MoE scaling \cit
 By treating unified-memory sparse MoE inference as a coupled bandwidth-and-speculation system rather than isolated micro-optimizations, we surpass $1{,}000\text{ GB/s}$ effective cluster iron on single-stream code and JSON ($1{,}151\text{--}1{,}272\text{ GB/s}$) and reach $2{,}188\text{--}2{,}326\text{ GB/s}$ ($4.26\times$ physical LPDDR5x wire speed) at 8-stream concurrency on dual NVIDIA DGX Sparks---while simultaneously expanding context to $1\text{M}$ tokens, transferring cleanly to abliterated \texttt{Mia-EAQ-v1.1-1017} ($15/15$ semantic parity at $1.19\times$ speedup), and freeing $+15\text{ GiB/node}$ of unified RAM.
 
 \section*{Acknowledgments}
-We thank \textbf{DeepSeek-AI} for the DeepSeek-V4.1-Flash MoE, MLA, Engram, and Multi-Token Prediction architecture; \textbf{Mia-AiLab} for the public EXL3 quantized base checkpoint (\texttt{c5534b90}) and secondary abliterated checkpoint (\texttt{45ee5d0f}); the upstream \textbf{TensorFold / DSpark} runtime contributors for the experimental TP=2 serving architecture; \textbf{\texttt{turboderp}} (\texttt{ExLlamaV3}) and \textbf{Tseng et al.} (\texttt{QTIP}, Cornell University) for trellis quantization and Hadamard \texttt{mul1} foundations; \textbf{Li et al.} (\texttt{EAGLE-3}), \textbf{Zhao et al.} (\texttt{FR-Spec}), and \textbf{Dinkelbach} (1967) for speculative decoding and optimal stopping theory; and \textbf{NVIDIA} for DGX Spark (\texttt{GB10}) hardware and playbook conventions. All code, kernels, calibration artifacts, and playbooks released by Random Llama Software, LLC are strictly clean-room Apache-2.0 works with zero redistributed upstream runtime binaries or model weights. Code: \href{https://github.com/random-llama/spark-1000gbs-moe}{\texttt{github.com/random-llama/spark-1000gbs-moe}}; Turnkey Playbook: \href{https://github.com/random-llama/dgx-spark-dsv41-1000gbs-recipe}{\texttt{github.com/random-llama/dgx-spark-dsv41-1000gbs-recipe}}; Artifacts: \href{https://huggingface.co/randomllama/DeepSeek-V4.1-Flash-EAQ216-HotBP-TP2}{\texttt{huggingface.co/randomllama/DeepSeek-V4.1-Flash-EAQ216-HotBP-TP2}}.
+We thank \textbf{DeepSeek-AI} for the DeepSeek-V4.1-Flash MoE, MLA, Engram, and Multi-Token Prediction architecture (MIT License); \textbf{Mia-AiLab} for the public EXL3 quantized checkpoints (\texttt{c5534b90} and \texttt{Mia-EAQ-v1.1-1017} \texttt{aee640e2}, MIT License); the upstream \textbf{TensorFold / DSpark} runtime contributors for the experimental TP=2 serving architecture; \textbf{\texttt{turboderp}} (\texttt{ExLlamaV3}) and \textbf{Tseng et al.} (\texttt{QTIP}, Cornell University) for trellis quantization and Hadamard \texttt{mul1} foundations; \textbf{Li et al.} (\texttt{EAGLE-3}), \textbf{Zhao et al.} (\texttt{FR-Spec}), and \textbf{Dinkelbach} (1967) for speculative decoding and optimal stopping theory; and \textbf{NVIDIA} for DGX Spark (\texttt{GB10}) hardware and playbook conventions. All code, kernels, calibration artifacts, signed telemetry receipts, and playbooks released by Random Llama Software, LLC are strictly clean-room Apache-2.0 works with zero redistributed upstream runtime binaries or model weights. Public resources:
+\begin{itemize}\small\setlength{\itemsep}{1pt}\setlength{\parskip}{0pt}
+  \item Core Kernels \& Whitepaper: \href{https://github.com/random-llama/spark-1000gbs-moe}{\texttt{github.com/random-llama/spark-1000gbs-moe}}
+  \item Turnkey 2$\times$ DGX Spark Playbook: \href{https://github.com/random-llama/dgx-spark-dsv41-1000gbs-recipe}{\texttt{github.com/random-llama/dgx-spark-dsv41-1000gbs-recipe}}
+  \item Calibration Artifacts (HF): \href{https://huggingface.co/randomllama/DeepSeek-V4.1-Flash-EAQ216-HotBP-TP2}{\texttt{huggingface.co/randomllama/DeepSeek-V4.1-Flash-EAQ216-HotBP-TP2}}
+  \item Signed Benchmarks (ReceiptBench): \href{https://receiptbench.dev/compare?a=c849587b-a8e8-435c-9eb6-d2122078442e&b=bcaa79a4-d745-4582-9a17-88d3e8607397}{\texttt{receiptbench.dev/compare}}
+\end{itemize}
 
 \clearpage
 \bibliographystyle{plain}

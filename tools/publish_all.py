@@ -207,6 +207,8 @@ def publish_live(args) -> int:
             for ots_name, ots_path in (("SHA256SUMS.txt.ots", CORE_DIR / "SHA256SUMS.txt.ots"), ("main.pdf.ots", CORE_DIR / "paper" / "main.pdf.ots")):
                 if ots_path.exists():
                     upload_list.append((ots_name, ots_path))
+            for rbz in sorted((CORE_DIR / "benchmarks" / "receipts").glob("receiptbench-*.rbz")):
+                upload_list.append((rbz.name, rbz))
             for fname, fpath in upload_list:
                 put_req = urllib.request.Request(
                     f"{bucket}/{fname}",

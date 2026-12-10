@@ -20,8 +20,9 @@ retain this NOTICE file and credit:
    Expert Coalescing on Dual NVIDIA DGX Sparks" (December 2026)
 
 Upstream Model & Format Acknowledgements (see THIRD_PARTY_LICENSES.md):
-- DeepSeek-V4.1-Flash base architecture and weights remain subject to the
-  upstream DeepSeek Model License.
+- DeepSeek-V4.1-Flash and DeepSeek-V4.1-Flash-1017 base architecture and weights
+  (DeepSeek-AI) and Mia-AiLab EXL3 quantized base checkpoints are licensed under
+  the upstream MIT License (not redistributed here).
 - EXL3 trellis quantization format lineage builds on ExLlamaV3 / QTIP
   (MIT License). No third-party proprietary serving binaries or closed-source
   precompiled `.cubin` artifacts are distributed in this repository.

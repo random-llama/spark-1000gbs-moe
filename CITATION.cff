@@ -10,13 +10,13 @@ authors:
     given-names: "Robert"
     affiliation: "Random Llama Software, LLC"
     website: "https://randomllama.dev"
-    # orcid: "https://orcid.org/0000-0000-0000-0000"  # Fill before public release
+    orcid: "https://orcid.org/0009-0000-3459-3295"
 repository-code: "https://github.com/random-llama/spark-1000gbs-moe"
 url: "https://randomllama.dev"
 identifiers:
   - type: doi
-    value: "10.5281/zenodo.PENDING"
-    description: "Zenodo archival DOI (mint on public release)"
+    value: "10.5281/zenodo.25069232"
+    description: "Zenodo archival DOI"
   - type: doi
     value: "10.57967/hf/PENDING"
     description: "Hugging Face companion artifact DOI (mint on public release)"
@@ -39,6 +39,7 @@ preferred-citation:
     - family-names: "Hattala"
       given-names: "Robert"
       affiliation: "Random Llama Software, LLC"
+      orcid: "https://orcid.org/0009-0000-3459-3295"
   title: "Breaking the LPDDR5x Memory Wall on 552B Sparse MoEs: Coupled Roofline-Split Precision, Dual-Plane SASS Speculation, and Free-Ride Expert Coalescing on Dual NVIDIA DGX Sparks"
   year: 2026
   month: 12

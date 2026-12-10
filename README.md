@@ -5,8 +5,8 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Paper PDF](https://img.shields.io/badge/Paper-main.pdf-b31b1b.svg)](paper/main.pdf)
 [![Turnkey Recipe](https://img.shields.io/badge/Playbook-dgx--spark--dsv41--1000gbs--recipe-1B365D.svg)](https://github.com/random-llama/dgx-spark-dsv41-1000gbs-recipe)
-[![ReceiptBench Certified](https://img.shields.io/badge/ReceiptBench-Verify_Live-008080.svg)](https://receiptbench.dev)
-[![Zenodo DOI](https://img.shields.io/badge/Zenodo-DOI_Pending-475569.svg)](CITATION.cff)
+[![ReceiptBench Certified](https://img.shields.io/badge/ReceiptBench-2x_Harness--valid-008080.svg)](https://receiptbench.dev/compare?a=c849587b-a8e8-435c-9eb6-d2122078442e&b=bcaa79a4-d745-4582-9a17-88d3e8607397)
+[![Zenodo DOI](https://img.shields.io/badge/Zenodo-10.5281%2Fzenodo.25069232-1B365D.svg)](https://doi.org/10.5281/zenodo.25069232)
 
 > **1,151–1,272 GB/s single-stream (C1) and 2,188–2,326 GB/s concurrent (C8) effective cluster iron** on a 552B-parameter Sparse MoE (DeepSeek-V4.1-Flash, 16.67B active params/tok, 1M context pool) running across two NVIDIA DGX Sparks whose combined physical LPDDR5x wire limit is **546 GB/s** (`2 x 273 GB/s`) — with **0 kernel Xids**, **15/15 semantic quality parity**, and **+14–16 GiB/Spark** free unified RAM post-972K Needle!
 
@@ -28,7 +28,16 @@ Using the standardized $3.0\text{-bpw}$ active-weight equivalence ($M_{\text{act
 | **`972K` Needle (`1M` Pool)** | `1,934 tok/s` PASS | **`2,173 tok/s`** PASS | **`2,172 tok/s`** PASS | `2,172` PASS | PASS | `AMETHYST-FALCON-7492` PASS |
 | **Vision PNG / Quality Audit** | `88.65` / PASS | `122.38` / PASS | `125.24` / **6/6 PASS** | `126.58` / PASS | **`127.70`** / **15/15 sem** | `0` Xids, `1.19x` faster parity |
 
-*(See [docs/ARCHITECTURE_DEEP_DIVE.md](docs/ARCHITECTURE_DEEP_DIVE.md) and [paper/main.pdf](paper/main.pdf) for the complete Phase 17.1 `Mia-EAQ-v1.1-1017` apples-to-apples scorecard and 15-prompt `Coal4(2..36)` vs Exact Top-6 parity receipt.)*
+*(Dual-Profile Note: `pre-1017` `c5534b90` is the canonical Phase 11–17.1 full-suite baseline leading prose, JSON, `C4`/`C8`, and `972K` Needle, while `1017` `T7-Mia1017` (`Mia-EAQ-v1.1-1017`, `aee640e2`) keeps the 8 sparse-attention indexer layers at source `BF16` precision — trading multi-stream `C4`/`C8` bandwidth for all-time C1 code `164.07 tok/s`, Vision `127.70 tok/s`, and `15/15` deep parity. See [docs/ARCHITECTURE_DEEP_DIVE.md](docs/ARCHITECTURE_DEEP_DIVE.md) and [paper/main.pdf](paper/main.pdf).)*
+
+### Independent Ed25519-Signed Verification (`receiptbench.dev`, `spark-2x` `TP2`, 28/28 `Harness-valid`)
+
+Both profiles passed all 28 automated checks (Ed25519 bundle signature, client retokenization, 3x45s anti-cache `temp=1.0` repeats, `tool-eval-bench` Hard Mode thinking ON + OFF, 0 errors, 0 kernel Xids) — [view live side-by-side comparison](https://receiptbench.dev/compare?a=c849587b-a8e8-435c-9eb6-d2122078442e&b=bcaa79a4-d745-4582-9a17-88d3e8607397):
+
+| Profile (HF Checkpoint) | Signed Receipt | C1 Draftable | C1 Adv. | C4 Agg | C8 Agg | TTFT p50 | Tool-Eval Hard (`no_think` / `think`) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **`T7-pre1017`** (`Mia-AiLab/DeepSeek-V4.1-Flash-EXL3-3.0bpw@c5534b90`) | [`c849587b`](https://receiptbench.dev/run/c849587b-a8e8-435c-9eb6-d2122078442e) | **`88.4 tok/s`** | **`72.6 tok/s`** | `156.9 tok/s` | `193.2 tok/s` | **`323 ms`** | **`87.0%`** (`87.0` / `81.0`) |
+| **`T7-Mia1017`** (`Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1.1-2.9-bpw@aee640e2`) | [`bcaa79a4`](https://receiptbench.dev/run/bcaa79a4-d745-4582-9a17-88d3e8607397) | `84.4 tok/s` | `70.0 tok/s` | **`158.0 tok/s`** | **`193.3 tok/s`** | `328 ms` | `82.0%` (`82.0` / `81.0`) |
 
 ---
 

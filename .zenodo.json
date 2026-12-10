@@ -1,17 +1,18 @@
 {
   "title": "Breaking the LPDDR5x Memory Wall on 552B Sparse MoEs: Coupled Roofline-Split Precision, Dual-Plane SASS Speculation, and Free-Ride Expert Coalescing on Dual NVIDIA DGX Sparks",
   "upload_type": "software",
-  "license": "Apache-2.0",
+  "license": "apache-2.0",
   "access_right": "open",
   "version": "1.0.0",
   "publication_date": "2026-12-10",
   "creators": [
     {
       "name": "Hattala, Robert",
-      "affiliation": "Random Llama Software, LLC"
+      "affiliation": "Random Llama Software, LLC",
+      "orcid": "0009-0000-3459-3295"
     }
   ],
-  "description": "<p>Clean-room CUDA kernels, GPU trellis transcoding tools, Layer-15 speculative survival probes, benchmark scorecards, and academic whitepaper demonstrating how six coupled hardware-software primitives break the 546 GB/s physical LPDDR5x memory wall on dual NVIDIA DGX Sparks (2x GB10, TP=2, 1M context pool, 0 Xids) serving DeepSeek-V4.1-Flash (552B total / 16.67B active).</p><p><strong>Canonical Phase 17.1 Scorecard (T7-pre1017 on c5534b90, TP=2, 0 Xids):</strong> 83.42 tok/s Maritime prose512 (647 GB/s), 95.85–96.41 tok/s Raft prose200 (743–747 GB/s), 142.94 tok/s code200 (164.07 tok/s / 1,272 GB/s on secondary Mia-1017 transfer with 15/15 semantic parity), 156.13 tok/s Peak JSON 384 (1,210 GB/s), 223.9–233.5 tok/s steady C4, 280.3–300.1 tok/s steady C8 (2,173–2,326 GB/s effective cluster iron), 2,679 tok/s cold 32K prefill, and 2,172 tok/s 972K Needle PASS while reclaiming +15–18 GiB/Spark unified RAM.</p><p><strong>Clean-Room Guarantee:</strong> Ships Apache-2.0 source code, calibration JSONs, and documentation only — zero upstream runtime binaries and zero redistributed model weights. See CREDITS.md for full attribution to DeepSeek-AI, Mia-AiLab, TensorFold/DSpark contributors, turboderp (ExLlamaV3), Tseng et al. (QTIP), Li et al. (EAGLE-3), Zhao et al. (FR-Spec), Dinkelbach, and NVIDIA.</p>",
+  "description": "<p>Clean-room CUDA kernels, GPU trellis transcoding tools, Layer-15 speculative survival probes, benchmark scorecards, Ed25519-signed ReceiptBench bundles, and academic whitepaper demonstrating how six coupled hardware-software primitives break the 546 GB/s physical LPDDR5x memory wall on dual NVIDIA DGX Sparks (2x GB10, TP=2, 1M context pool, 0 Xids) serving DeepSeek-V4.1-Flash (552B total / 16.67B active).</p><p><strong>Dual-Profile Phase 17.1 Headline Scorecard (TP=2, 0 Xids):</strong> (1) <em>Canonical Full-Suite Baseline (T7-pre1017 / T5 on c5534b90):</em> 83.42 tok/s Maritime prose512 (647 GB/s), 95.85–96.41 tok/s Raft prose200 (743–747 GB/s), 156.13 tok/s Peak JSON 384 (1,210 GB/s), 223.9–233.5 tok/s steady C4, 280.3–300.1 tok/s steady C8 (2,173–2,326 GB/s effective cluster iron), 2,679 tok/s cold 32K prefill, and 2,172 tok/s 972K Needle PASS while reclaiming +15–18 GiB/Spark unified RAM. (2) <em>Flagship 1017 Agentic Coding Profile (T7-Mia1017 on aee640e2 / 45ee5d0f):</em> 164.07 tok/s C1 code200 (1,272 GB/s effective iron, all-time record), 127.70 tok/s Vision PNG, 76.29 tok/s stochastic (temp=0.7), and 15/15 deep semantic parity at 1.19x speedup vs Exact Top-6.</p><p><strong>Independent Ed25519-Signed Verification (ReceiptBench spark-2x TP2, 28/28 Harness-valid):</strong> Sustained anti-cache temp=1.0 throughput + Tool-Eval Hard Mode verified live at receiptbench.dev — T7-pre1017 (c849587b): 88.4 tok/s C1 draftable, 72.6 C1 adv, 156.9 C4, 193.2 C8, 323 ms TTFT, 87.0% Tool-Eval; T7-Mia1017 (bcaa79a4): 84.4 tok/s C1 draftable, 70.0 C1 adv, 158.0 C4, 193.3 C8, 328 ms TTFT, 82.0% Tool-Eval (0 errors, 0 kernel Xids).</p><p><strong>Clean-Room Guarantee:</strong> Ships Apache-2.0 source code, calibration JSONs, signed telemetry receipts, and documentation only — zero upstream runtime binaries and zero redistributed model weights. See CREDITS.md for full attribution to DeepSeek-AI, Mia-AiLab, TensorFold/DSpark contributors, turboderp (ExLlamaV3), Tseng et al. (QTIP), Li et al. (EAGLE-3), Zhao et al. (FR-Spec), Dinkelbach, and NVIDIA.</p>",
   "keywords": [
     "mixture-of-experts",
     "sparse-moe",
@@ -44,7 +45,12 @@
       "resource_type": "dataset"
     },
     {
-      "identifier": "https://receiptbench.dev",
+      "identifier": "https://receiptbench.dev/run/c849587b-a8e8-435c-9eb6-d2122078442e",
+      "relation": "isCitedBy",
+      "resource_type": "other"
+    },
+    {
+      "identifier": "https://receiptbench.dev/run/bcaa79a4-d745-4582-9a17-88d3e8607397",
       "relation": "isCitedBy",
       "resource_type": "other"
     }

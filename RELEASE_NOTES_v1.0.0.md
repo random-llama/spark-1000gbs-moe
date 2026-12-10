@@ -1,9 +1,11 @@
 # Release `v1.0.0` — Breaking the LPDDR5x Memory Wall on 552B Sparse MoEs
 
-**Author:** Robert Hattala (`Random Llama Software, LLC`, `https://randomllama.dev`)  
-**Canonical Checkpoint:** `Mia-AiLab/DeepSeek-V4.1-Flash-EXL3-3.0bpw` (`c5534b90602b4090980a1c3ded1eb3b4d99a38d5`) on **Dual NVIDIA DGX Spark (`2x GB10`, `TP=2`, `546 GB/s` physical LPDDR5x wire limit)**  
+**Author:** Robert Hattala (`Random Llama Software, LLC`, `https://randomllama.dev`, ORCID [`0009-0000-3459-3295`](https://orcid.org/0009-0000-3459-3295))  
+**Archival DOI (Zenodo):** [`10.5281/zenodo.25069232`](https://doi.org/10.5281/zenodo.25069232)  
+**Dual Verified Checkpoints (MIT):** `Mia-AiLab/DeepSeek-V4.1-Flash-EXL3-3.0bpw` (`c5534b90`, Canonical Full-Suite Baseline) & `Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1.1-2.9-bpw` (`aee640e2`, Flagship 1017 Agentic Coding Profile) on **Dual NVIDIA DGX Spark (`2x GB10`, `TP=2`, `546 GB/s` physical LPDDR5x wire limit)**  
 **Companion Turnkey Playbook:** [`random-llama/dgx-spark-dsv41-1000gbs-recipe`](https://github.com/random-llama/dgx-spark-dsv41-1000gbs-recipe)  
-**Companion Calibration Artifacts (HF):** [`randomllama/DeepSeek-V4.1-Flash-EAQ216-HotBP-TP2`](https://huggingface.co/randomllama/DeepSeek-V4.1-Flash-EAQ216-HotBP-TP2)
+**Companion Calibration Artifacts (HF):** [`randomllama/DeepSeek-V4.1-Flash-EAQ216-HotBP-TP2`](https://huggingface.co/randomllama/DeepSeek-V4.1-Flash-EAQ216-HotBP-TP2)  
+**Live Independent Comparison:** [ReceiptBench Side-by-Side (`spark-2x` `TP2`, 28/28 `Harness-valid`)](https://receiptbench.dev/compare?a=c849587b-a8e8-435c-9eb6-d2122078442e&b=bcaa79a4-d745-4582-9a17-88d3e8607397)
 
 ---
 
@@ -20,7 +22,7 @@
 
 ## Dual-Spark (`TP=2`) Scorecard Summary (`1M` Context Pool, `0` Xids)
 
-| Workload | P11 `3.0-bpw` Baseline | **Canonical `T7-pre1017` (`c5534b90`)** | `T5` Concurrency (`c5534b90`) | Secondary Transfer `T7-Mia1017` (`45ee5d0f`) |
+| Workload | P11 `3.0-bpw` Baseline | **Canonical `T7-pre1017` (`c5534b90`)** | `T5` Concurrency (`c5534b90`) | **Flagship `T7-Mia1017` (`aee640e2` / `45ee5d0f`)** |
 |---|---:|---:|---:|---:|
 | Warm Maritime `prose512` (`temp=0`) | `59.10 tok/s` | **`83.42 tok/s`** (`647 GB/s`) | `79.90 tok/s` | `77.74 tok/s` |
 | Warm Raft `prose200` (`temp=0`) | `68.31 tok/s` | **`95.85 tok/s`** (`96.41` T2) | `92.60 tok/s` | `89.73 tok/s` |
@@ -30,7 +32,16 @@
 | Cold `32K` / `972K` Needle | `2,316` / `1,934` | **`2,679`** / **`2,172 tok/s` PASS** | **`2,679`** / **`2,172` PASS** | PASS |
 | Vision PNG / Quality Parity | `88.65` / PASS | `126.58` / `6/6` + `13/15` cap | `125.24` / `6/6 PASS` | **`127.70`** / **`15/15` semantic PASS** |
 
-- **Independent Sustained Verification (`sparklab` `temp=1.0`, anti-cache nonces + Tool-Eval Hard Mode):** Signed Ed25519 ReceiptBench Certified `spark-2x` bundle linked directly on [receiptbench.dev](https://receiptbench.dev).
+### Independent Ed25519-Signed Verification (`receiptbench.dev`, `spark-2x` `TP2`, 28/28 `Harness-valid`)
+
+Both profiles were independently benchmarked end-to-end under `sparklab` (`temp=1.0`, anti-cache random nonces, 3x45s repeats, client retokenization) + `tool-eval-bench` Hard Mode (thinking ON and OFF) with 0 request errors and 0 kernel Xids:
+
+| Profile | Live Signed Receipt | C1 Draftable | C1 Adv. | C4 Agg | C8 Agg | TTFT p50 | Tool-Eval Hard (`no_think` / `think`) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **`T7-pre1017`** (`c5534b90`) | [`c849587b`](https://receiptbench.dev/run/c849587b-a8e8-435c-9eb6-d2122078442e) | **`88.4 tok/s`** | **`72.6 tok/s`** | `156.9 tok/s` | `193.2 tok/s` | **`323 ms`** | **`87.0%`** (`87.0` / `81.0`) |
+| **`T7-Mia1017`** (`aee640e2`) | [`bcaa79a4`](https://receiptbench.dev/run/bcaa79a4-d745-4582-9a17-88d3e8607397) | `84.4 tok/s` | `70.0 tok/s` | **`158.0 tok/s`** | **`193.3 tok/s`** | `328 ms` | `82.0%` (`82.0` / `81.0`) |
+
+- Side-by-side comparison: [`receiptbench.dev/compare`](https://receiptbench.dev/compare?a=c849587b-a8e8-435c-9eb6-d2122078442e&b=bcaa79a4-d745-4582-9a17-88d3e8607397)
 
 ---
 
@@ -40,6 +51,7 @@
 - `SHA256SUMS.txt` & `SHA256SUMS.txt.ots` — Deterministic SHA-256 manifest + Bitcoin OpenTimestamps proof
 - `paper/main.pdf.ots` — Direct Bitcoin OpenTimestamps proof of the whitepaper PDF
 - `benchmarks/receipts/phase17_scorecard_tp2.json` — Complete Phase 17/17.1 dual-Spark lab telemetry
-- Signed ReceiptBench Certified `.rbz` bundle (`spark-2x`, `TP2`, `EAQ-2.16bpw`, `mtp`)
+- `benchmarks/receipts/receiptbench-c849587b-spark2x-pre1017.rbz` — Ed25519-signed ReceiptBench Certified bundle (`T7-pre1017`, `28/28` PASS)
+- `benchmarks/receipts/receiptbench-bcaa79a4-spark2x-mia1017.rbz` — Ed25519-signed ReceiptBench Certified bundle (`T7-Mia1017`, `28/28` PASS)
 
 See [`CREDITS.md`](CREDITS.md), [`NOTICE`](NOTICE), and [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) for complete upstream attributions and clean-room guarantees.

@@ -19,8 +19,8 @@ tools in `tools/` and `reproduce/`.
 
 | Component | Upstream Project / Author | License | Relationship |
 |---|---|---|---|
-| **DeepSeek-V4.1-Flash** base weights & architecture (MLA + 384-expert MoE + MTP) | DeepSeek-AI | Upstream DeepSeek Model License / MIT (per Hugging Face repo) | Upstream base model; not redistributed here. Users obtain weights directly under upstream terms. |
-| **DeepSeek-V4.1-Flash EXL3** quantized base checkpoints (`c5534b90`, `45ee5d0f`) | Mia-AiLab | MIT License (per `Mia-AiLab/DeepSeek-V4.1-Flash-EXL3-3.0bpw`) | Input checkpoints read locally by `tools/transcode_eaq216.py` and `tools/build_fp8_prefill_shadow.py`. Not redistributed here. |
+| **DeepSeek-V4.1-Flash & DeepSeek-V4.1-Flash-1017** base weights & architecture (MLA + 384-expert MoE + MTP) | DeepSeek-AI | MIT License | Upstream base models; not redistributed here. Users obtain weights directly under the upstream MIT License. |
+| **DeepSeek-V4.1-Flash EXL3 & 1017-EAQ-v1.1** quantized base checkpoints (`c5534b90`, `45ee5d0f` / `aee640e2`) | Mia-AiLab | MIT License | Input checkpoints read locally by `tools/transcode_eaq216.py` and `tools/build_fp8_prefill_shadow.py`. Not redistributed here. |
 | **TensorFold / DSpark Runtime (`TFDSRK01`)** | Upstream TensorFold / DSpark contributors | Upstream runtime license | Experimental host serving runtime; zero upstream binaries or compiled `.cubin`/`.so` blobs are distributed here. |
 | **EXL3 / QTIP** 256-weight 16x16 trellis quantization & Hadamard transform math | `turboderp` (`ExLlamaV3`) / Tseng et al. (`QTIP`, Cornell) | MIT License | Mathematical format lineage and optional `exllamav3` Python helper bindings used during offline transcoding. |
 | **Speculative Decoding & Optimal Stopping Literature** | Li et al. (`EAGLE-3`), Zhao et al. (`FR-Spec`), Dinkelbach (1967) | Academic citations | Theoretical foundations cited in `paper/main.tex` and `CREDITS.md`. |

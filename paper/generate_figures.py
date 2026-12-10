@@ -93,8 +93,17 @@ def make_fig1(ledger):
     ax1.set_ylim(350, 1460)
     ax1.legend(loc="upper left", fontsize=7.4, frameon=True, framealpha=0.94)
     ax1.annotate(f"{js[-1]:.0f} GB/s\n({js[-1]/546:.2f}x wire)", xy=(x[-1], js[-1]),
-                 xytext=(x[-1]-1.75, js[-1]+125), fontsize=7.9, fontweight="bold", color=PAL["purple"],
+                 xytext=(x[-1]-2.1, js[-1]-155), fontsize=7.6, fontweight="bold", color=PAL["purple"],
                  arrowprops=dict(arrowstyle="->", color=PAL["purple"], lw=1.0))
+    mia = ledger.get("mia1017_transfer_receipt") or {}
+    if mia.get("code200_effective_iron_gbs"):
+        mia_bw = float(mia["code200_effective_iron_gbs"])
+        ax1.scatter([x[-1]], [mia_bw], marker="*", s=130, color=PAL["crimson"], zorder=6,
+                    label=f"T7-Mia1017 Code ({mia.get('code200_gauntlet_tps')} tok/s)")
+        ax1.annotate(f"Mia-1017 Code\n{mia_bw:.0f} GB/s ({mia_bw/546:.2f}x)", xy=(x[-1], mia_bw),
+                     xytext=(x[-1]-2.45, mia_bw+55), fontsize=7.6, fontweight="bold", color=PAL["crimson"],
+                     arrowprops=dict(arrowstyle="->", color=PAL["crimson"], lw=1.0))
+        ax1.legend(loc="upper left", fontsize=7.0, frameon=True, framealpha=0.94)
 
     ax2.axhline(546.0, color=PAL["crimson"], lw=1.6, ls="--", label="Physical LPDDR5x Limit (546 GB/s)")
     ax2.plot(x, c4, "s-", color=PAL["teal"], lw=2.2, ms=6.0, label="Steady C4 (4 Concurrent Prose)")
