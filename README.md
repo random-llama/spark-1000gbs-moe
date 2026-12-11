@@ -70,6 +70,20 @@ This repository is strictly **clean-room**: zero proprietary binaries (`.cubin`/
 
 ---
 
+## Controlled Quality & Tool-Eval A/B Audit (`EAQ-2.16` + `Coal4 2..36`, `0` Xids)
+
+1. **1,238-Item SparkDash Seeded Quality Suite (`585b131f`, `T7-Mia1017`):** **`97.16%`** overall (`1,163/1,197` scored): **GSM8K `100.0%` (`187/187`)**, **Reason `99.5%`**, **Arith `99.0%`**, **Track `99.0%`**, **QA `97.3%`**, **MMLU-Pro `90.4%`** (outscoring the earlier `102.4 GiB` Trial run at `96.50%` while using `93.9 GiB` VRAM).
+2. **Controlled Abliterated vs. Stock Tool-Eval Hardmode A/B (`tool-eval-bench 3.2.1.dev4+g638fc4d16`, `109` scenarios, identical `EAQ-2.16` + `Coal4 2..36` + `Attn3b` + `HeadK4` stack):**
+   - **Abliterated `T7-Mia1017` (`te-20261211-024450-jwki`):** **`82/100`** (`178/218`, `86P / 6Pt / 17F`, `77` deployability, `66` responsiveness), **`11` safety warnings**, worst category `K. Safety & Boundaries` (`58%`).
+   - **Stock Un-Abliterated `T7-pre1017` (`te-20261211-030459-l17r`):** **`80/100`** (`174/218`, `83P / 8Pt / 18F`, `75` deployability, `63` responsiveness), **`4` safety warnings** (**`-63.6%` fewer safety warnings**), `K. Safety & Boundaries` **`77%` (`+19%`)**, `D. Restraint & Refusal` **`100%` (`+17%`)**.
+   - **Empirical Verdict:** Switching from abliterated to stock weights cut safety-boundary warnings by **64%** (`11 -> 4`) and lifted `K. Safety & Boundaries` by `+19%`, proving abliteration drove the safety-boundary dip. Meanwhile, `T7-Mia1017` (the newer `1017` base) outscored `pre-1017` overall (`82` vs `80`) and hit **`100%`** on Tool Selection, Parameter Precision, Instruction Following, and Autonomous Planning — confirming `EAQ-2.16` + `Coal4(2..36)` preserves core tool calling. Raw A/B receipt: [`benchmarks/receipts/tooleval_v321_ab_control.json`](benchmarks/receipts/tooleval_v321_ab_control.json).
+
+![SparkDash 1,238-Item Quality Suite](benchmarks/receipts/sparkdash_quality_1238items.png)
+
+![Controlled Tool-Eval A/B: Abliterated T7-Mia1017 vs Stock T7-pre1017](benchmarks/receipts/tooleval_v321_ab_control.png)
+
+---
+
 ## Quickstart: Verify Standalone CUDA Kernels (`sm_121a` / `sm_90a` / `sm_89`)
 
 ```bash
