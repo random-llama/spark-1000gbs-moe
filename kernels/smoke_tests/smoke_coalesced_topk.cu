@@ -54,12 +54,14 @@ static void run_case(int R, int is_interior, uint32_t alive_mask, uint64_t ancho
         h_wts[r * slots + 6] = 1.0f;
     }
 
-    // Exact CPU reference
+    // Exact CPU reference (with strictly row-local Anchor keep and multi-anchor protection)
     std::vector<int> mand(384, 0), orig(384, 0);
+    std::vector<std::vector<int>> anc_mand(R, std::vector<int>(top_k, 0));
     std::vector<int32_t> ref_pick = h_pick;
     std::vector<float> ref_wts = h_wts;
     for (int r = 0; r < R; ++r) {
-        const bool alive = (r >= 32) ? true : (((alive_mask >> r) & 1u) != 0u);
+        const bool is_anc = ((anchor_mask >> r) & 1ULL) != 0ULL;
+        const bool alive = is_anc || (r >= 32) || (((alive_mask >> r) & 1u) != 0u);
         if (!alive) {
             for (int k = 0; k < top_k; ++k) {
                 ref_pick[r * slots + k] = -1;
@@ -69,7 +71,6 @@ static void run_case(int R, int is_interior, uint32_t alive_mask, uint64_t ancho
         }
         float rsum = 0.0f;
         for (int k = 0; k < top_k; ++k) rsum += h_wts[r * slots + k];
-        const bool is_anc = ((anchor_mask >> r) & 1ULL) != 0ULL;
         for (int k = 0; k < top_k; ++k) {
             const int eid = h_pick[r * slots + k];
             orig[eid] = 1;
@@ -82,15 +83,18 @@ static void run_case(int R, int is_interior, uint32_t alive_mask, uint64_t ancho
             }
             const float wn = h_wts[r * slots + k] / rsum;
             const bool m = is_anc ? (rk < amin || wn >= tau0) : (rk < smin || wn >= taus);
+            if (is_anc && m) anc_mand[r][k] = 1;
             if (m) mand[eid] = 1;
         }
     }
     for (int r = 0; r < R; ++r) {
-        const bool alive = (r >= 32) ? true : (((alive_mask >> r) & 1u) != 0u);
+        const bool is_anc = ((anchor_mask >> r) & 1ULL) != 0ULL;
+        const bool alive = is_anc || (r >= 32) || (((alive_mask >> r) & 1u) != 0u);
         if (!alive) continue;
         for (int k = 0; k < top_k; ++k) {
             const int eid = ref_pick[r * slots + k];
-            if (eid >= 0 && mand[eid] == 0) {
+            const bool keep = is_anc ? (anc_mand[r][k] != 0) : (mand[eid] != 0);
+            if (eid >= 0 && !keep) {
                 ref_pick[r * slots + k] = -1;
                 ref_wts[r * slots + k] = 0.0f;
             }
@@ -176,9 +180,10 @@ static void run_case(int R, int is_interior, uint32_t alive_mask, uint64_t ancho
                 expert_counts[p]++;
             }
         }
-        const bool alive = (r >= 32) ? true : (((alive_mask >> r) & 1u) != 0u);
-        if (alive && r >= 1 && (out_pick[r * slots + 4] < 0 || fabsf(out_wts[r * slots + 4] - 0.08f) > 1e-6f)) {
-            fprintf(stderr, "FAIL Free-Ride expert 10 dropped or rescaled at r=%d\n", r);
+        const bool is_anc = ((anchor_mask >> r) & 1ULL) != 0ULL;
+        const bool alive = is_anc || (r >= 32) || (((alive_mask >> r) & 1u) != 0u);
+        if (alive && !is_anc && (out_pick[r * slots + 4] < 0 || fabsf(out_wts[r * slots + 4] - 0.08f) > 1e-6f)) {
+            fprintf(stderr, "FAIL Free-Ride expert 10 dropped or rescaled at spec row r=%d\n", r);
             exit(1);
         }
     }

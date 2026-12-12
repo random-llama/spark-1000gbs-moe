@@ -176,6 +176,7 @@ extern "C" __global__ void __launch_bounds__(64) dsv41_igdrem_probe_decide_kerne
     __shared__ __align__(16) int32_t s_depth[32];
 
     const int tid = threadIdx.x;
+    if (rank <= 0 || rank > 64) return;
     const int in_dim = rank + 7;
     const float inv_sqrt_r = rsqrtf(static_cast<float>(rank));
     const int max_d = (n_draft < 31) ? n_draft : 31;
@@ -286,6 +287,7 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_coupled_moe_routing_kern
     __shared__ __align__(16) uint32_t s_orig[384];
     __shared__ __align__(16) float s_row_sum[64];
     __shared__ __align__(16) float s_row_w[64][8];
+    __shared__ __align__(16) uint8_t s_anchor_mand[64][8];
     __shared__ __align__(16) int32_t s_red_o[8];
     __shared__ __align__(16) int32_t s_red_k[8];
     __shared__ __align__(16) uint64_t s_amask;
@@ -329,11 +331,17 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_coupled_moe_routing_kern
 
     // Pass 1: Zero-Sync IG-DREM dead-row masking (pick = -1, wts = 0.0f)
     // and mandatory expert bitmap construction s_mand[384].
+    // Anchor rows (is_anchor) are always alive and decide their own keep mask
+    // strictly row-locally (immune to neighboring rows or speculative masking).
     for (int idx = tid; idx < total; idx += 256) {
         const int r = idx / top_k;
         const int k = idx - r * top_k;
         const int pos = r * slots + k;
-        const bool alive = (r >= 32) ? true : ((alive_mask & (1u << r)) != 0u);
+        const bool is_anchor = (r < 64) ? (((amask >> r) & 1ULL) != 0ULL) : (r == 0);
+        const bool alive = is_anchor || (r >= 32) || ((alive_mask & (1u << r)) != 0u);
+        if (do_coal && r < 64 && k < 8) {
+            s_anchor_mand[r][k] = 0u;
+        }
         if (!alive) {
             pick[pos] = -1;
             wts[pos] = 0.0f;
@@ -348,10 +356,12 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_coupled_moe_routing_kern
                     if (wj > wk || (wj == wk && j < k)) ++rank;
                 }
                 const float w_norm = wk / s_row_sum[r];
-                const bool is_anchor = (r < 64) ? (((amask >> r) & 1ULL) != 0ULL) : (r == 0);
                 const bool mand = is_anchor
                     ? (rank < coal_anchor_min || w_norm >= coalesce_tau_r0)
                     : (rank < coal_spec_min || w_norm >= coalesce_tau_spec);
+                if (is_anchor && r < 64 && k < 8) {
+                    s_anchor_mand[r][k] = mand ? 1u : 0u;
+                }
                 if (mand) {
                     s_mand[eid] = 1u;
                 }
@@ -360,19 +370,24 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_coupled_moe_routing_kern
     }
     __syncthreads();
 
-    // Pass 2: Free-Ride Coalescing (weak slots colliding with s_mand[eid] == 1
-    // survive with exact unscaled weight a = 1.0; unshared weak tails drop to
-    // pick = -1, wts = 0.0f) + HotBP priority-weighted hit/mass tally.
+    // Pass 2: Row-local keep for Anchor rows; Free-Ride Coalescing for Speculative
+    // rows (weak slots colliding with s_mand[eid] == 1 survive with exact unscaled
+    // weight a = 1.0; unshared weak tails drop to pick = -1, wts = 0.0f) + HotBP
+    // priority-weighted hit/mass tally.
     for (int idx = tid; idx < total; idx += 256) {
         const int r = idx / top_k;
         const int k = idx - r * top_k;
         const int pos = r * slots + k;
-        const bool alive = (r >= 32) ? true : ((alive_mask & (1u << r)) != 0u);
+        const bool is_anchor = (r < 64) ? (((amask >> r) & 1ULL) != 0ULL) : (r == 0);
+        const bool alive = is_anchor || (r >= 32) || ((alive_mask & (1u << r)) != 0u);
         if (!alive) continue;
         int eid = pick[pos];
         float w = wts[pos];
         if (do_coal && eid >= 0 && eid < 384) {
-            if (s_mand[eid] == 0u) {
+            const bool keep = is_anchor
+                ? ((r < 64 && k < 8) ? (s_anchor_mand[r][k] != 0u) : true)
+                : (s_mand[eid] != 0u);
+            if (!keep) {
                 eid = -1;
                 w = 0.0f;
                 pick[pos] = -1;
@@ -380,10 +395,9 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_coupled_moe_routing_kern
             }
         }
         if (do_bitplane > 0 && hot_shadow_map != nullptr && w > 0.0f && eid >= 0 && eid < 384) {
-            const bool is_anchor = (r < 64) ? (((amask >> r) & 1ULL) != 0ULL) : (r == 0);
-            const bool prot_hi = (r == 0) ||
+            const bool prot_hi = is_anchor ||
                                  (do_bitplane == 2 && r == 1 && k < 3) ||
-                                 (do_bitplane == 3 && (is_anchor || (r == 1 && k < 4)));
+                                 (do_bitplane == 3 && r == 1 && k < 4);
             const float prio = prot_hi ? 10.0f : ((k == 0) ? 2.0f : 1.0f);
             atomicAdd(&s_mass[eid], prio * w);
             atomicAdd(&s_hits[eid], 1);
@@ -392,17 +406,18 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_coupled_moe_routing_kern
     __syncthreads();
 
     // Pass 3: HotBP 1/2/3 Dual-Plane redirect for unshared speculative Hot-64
-    // tail hits -> 2.0-bpw shadow indices [384..447].
+    // tail hits -> 2.0-bpw shadow indices [384..447]. Every is_anchor row (r >= 0)
+    // is unconditionally protected at full 3.0-bpw.
     for (int idx = tid; idx < total; idx += 256) {
         const int r = idx / top_k;
         const int k = idx - r * top_k;
         const int pos = r * slots + k;
         int eid = pick[pos];
         const float w = wts[pos];
-        if (do_bitplane > 0 && hot_shadow_map != nullptr && R > 1 && r > 0 && w > 0.0f) {
-            const bool is_anchor = (r < 64) ? (((amask >> r) & 1ULL) != 0ULL) : false;
+        const bool is_anchor = (r < 64) ? (((amask >> r) & 1ULL) != 0ULL) : (r == 0);
+        if (do_bitplane > 0 && hot_shadow_map != nullptr && R > 1 && !is_anchor && w > 0.0f) {
             const bool prot = (do_bitplane == 1) ? (k == 0) :
-                              ((do_bitplane == 2) ? (r == 1 && k < 3) : (is_anchor || (r == 1 && k < 4)));
+                              ((do_bitplane == 2) ? (r == 1 && k < 3) : (r == 1 && k < 4));
             if (!prot) {
                 const bool alive = (r >= 32) ? true : ((alive_mask & (1u << r)) != 0u);
                 if (alive && eid >= 0 && eid < 384) {
@@ -451,6 +466,161 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_coupled_moe_routing_kern
                 atomicAdd(&d_coal_stats[2], static_cast<unsigned long long>(vk));
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2b. Guarded Packed-Tally Top-6 Specialization (30 regs, 1,600 B SMEM)
+// ---------------------------------------------------------------------------
+// Host dispatcher MUST enforce: top_k == 6, slots >= 6, 1 <= R <= 32,
+// coalesce_mode > 0, 256 threads/block. All other shapes (including top_k == 3
+// MTP layers or coalesce_mode == 0) fall back to dsv41_coupled_moe_routing_kernel.
+// Preserves exact multi-anchor HotBP protection and strictly row-local anchor
+// keep decisions.
+extern "C" __global__ void __launch_bounds__(256) dsv41_coupled_moe_routing_fast6_kernel(
+    int32_t* __restrict__ pick,
+    float* __restrict__ wts,
+    const int32_t* __restrict__ hot_shadow_map,
+    const uint32_t* __restrict__ d_alive_mask,
+    int32_t* __restrict__ pick6_out,
+    float* __restrict__ wts6_out,
+    const uint64_t* __restrict__ d_anchor_mask,
+    int R, int slots, int top_k,
+    int do_igdrem,
+    int do_bitplane,
+    float tau_full_3bpw_mass,
+    int coalesce_mode,
+    float coalesce_tau_r0,
+    float coalesce_tau_spec,
+    int coal_anchor_min,
+    int coal_spec_min,
+    unsigned long long* __restrict__ d_coal_stats
+) {
+    (void)top_k;
+    (void)coalesce_mode;
+    __shared__ __align__(16) uint32_t tally[384];
+    __shared__ __align__(16) int32_t s_red_o[8];
+    __shared__ __align__(16) int32_t s_red_k[8];
+    const int tid = threadIdx.x;
+    for (int i = tid; i < 384; i += 256) tally[i] = 0u;
+    const uint32_t live = (do_igdrem && d_alive_mask != nullptr) ? (*d_alive_mask | 1u) : ~0u;
+    const uint64_t anchor = (d_anchor_mask != nullptr) ? (*d_anchor_mask | 1ULL) : 1ULL;
+    const int r = tid / 6;
+    const int k = tid - r * 6;
+    const bool valid = (tid < R * 6);
+    const int pos = r * slots + k;
+    int e = valid ? pick[pos] : -1;
+    float w = valid ? wts[pos] : 0.0f;
+    const bool is_anchor = valid && (((anchor >> r) & 1ULL) != 0ULL);
+    __syncthreads();
+
+    if (valid && !is_anchor && (((live >> r) & 1u) == 0u)) {
+        e = -1;
+        w = 0.0f;
+    }
+    bool anchor_keep = false;
+    if (e >= 0 && e < 384) {
+        float s = 0.0f;
+        int rk = 0;
+#pragma unroll
+        for (int j = 0; j < 6; ++j) {
+            const float x = wts[r * slots + j];
+            if (x > 0.0f) s += x;
+            rk += (x > w || (x == w && j < k)) ? 1 : 0;
+        }
+        const float a = w / ((s > 1e-8f) ? s : 1.0f);
+        const bool m = is_anchor
+            ? (rk < coal_anchor_min || a >= coalesce_tau_r0)
+            : (rk < coal_spec_min || a >= coalesce_tau_spec);
+        anchor_keep = is_anchor && m;
+        // Pack: bits [16..] = mandatory hits, bits [8..15] = orig presence,
+        // bits [0..7] = surviving positive hits (anchors only count if row-locally kept).
+        const uint32_t pos_hit = (!is_anchor || m) && (w > 0.0f) ? 1u : 0u;
+        atomicAdd(&tally[e], (m ? 65536u : 0u) + 256u + pos_hit);
+    }
+    __syncthreads();
+
+    if (valid) {
+        if (e >= 0 && e < 384) {
+            const uint32_t t = tally[e];
+            const bool keep = is_anchor ? anchor_keep : ((t >> 16) != 0u);
+            if (!keep) {
+                e = -1;
+                w = 0.0f;
+            } else if (do_bitplane > 0 && hot_shadow_map != nullptr && R > 1 && !is_anchor && w > 0.0f && (t & 255u) == 1u) {
+                const bool prot = (do_bitplane == 1) ? (k == 0) :
+                                  ((do_bitplane == 2) ? (r == 1 && k < 3) : (r == 1 && k < 4));
+                const float prio = (k == 0) ? 2.0f : 1.0f;
+                const int id = hot_shadow_map[e];
+                if (!prot && id >= 384 && prio * w < tau_full_3bpw_mass) {
+                    e = id;
+                }
+            }
+        }
+        pick[pos] = e;
+        wts[pos] = w;
+        if (pick6_out != nullptr && wts6_out != nullptr) {
+            pick6_out[tid] = e;
+            wts6_out[tid] = w;
+        }
+    }
+
+    if (d_coal_stats != nullptr) {
+        int lo = 0, lk = 0;
+        for (int ei = tid; ei < 384; ei += 256) {
+            lo += (tally[ei] != 0u) ? 1 : 0;
+            lk += (tally[ei] >= 65536u) ? 1 : 0;
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            lo += __shfl_down_sync(0xFFFFFFFFu, lo, off);
+            lk += __shfl_down_sync(0xFFFFFFFFu, lk, off);
+        }
+        const int wid = tid >> 5;
+        const int lane = tid & 31;
+        if (lane == 0) {
+            s_red_o[wid] = lo;
+            s_red_k[wid] = lk;
+        }
+        __syncthreads();
+        if (wid == 0) {
+            int vo = (lane < 8) ? s_red_o[lane] : 0;
+            int vk = (lane < 8) ? s_red_k[lane] : 0;
+            for (int off = 4; off > 0; off >>= 1) {
+                vo += __shfl_down_sync(0xFFFFFFFFu, vo, off);
+                vk += __shfl_down_sync(0xFFFFFFFFu, vk, off);
+            }
+            if (lane == 0) {
+                atomicAdd(&d_coal_stats[0], 1ULL);
+                atomicAdd(&d_coal_stats[1], static_cast<unsigned long long>(vo));
+                atomicAdd(&d_coal_stats[2], static_cast<unsigned long long>(vk));
+            }
+        }
+    }
+}
+
+inline void launch_dsv41_coupled_moe_routing(
+    int32_t* pick, float* wts,
+    const int32_t* hot_shadow_map, const uint32_t* d_alive_mask,
+    int32_t* pick6_out, float* wts6_out, const uint64_t* d_anchor_mask,
+    int R, int slots, int top_k,
+    int do_igdrem, int do_bitplane, float tau_full_3bpw_mass,
+    int coalesce_mode, float coalesce_tau_r0, float coalesce_tau_spec,
+    int coal_anchor_min, int coal_spec_min,
+    unsigned long long* d_coal_stats,
+    cudaStream_t stream = 0
+) {
+    if (top_k == 6 && slots >= 6 && R >= 1 && R <= 32 && coalesce_mode > 0) {
+        dsv41_coupled_moe_routing_fast6_kernel<<<1, 256, 0, stream>>>(
+            pick, wts, hot_shadow_map, d_alive_mask, pick6_out, wts6_out, d_anchor_mask,
+            R, slots, top_k, do_igdrem, do_bitplane, tau_full_3bpw_mass,
+            coalesce_mode, coalesce_tau_r0, coalesce_tau_spec, coal_anchor_min, coal_spec_min,
+            d_coal_stats);
+    } else {
+        dsv41_coupled_moe_routing_kernel<<<1, 256, 0, stream>>>(
+            pick, wts, hot_shadow_map, d_alive_mask, pick6_out, wts6_out, d_anchor_mask,
+            R, slots, top_k, do_igdrem, do_bitplane, tau_full_3bpw_mass,
+            coalesce_mode, coalesce_tau_r0, coalesce_tau_spec, coal_anchor_min, coal_spec_min,
+            d_coal_stats);
     }
 }
 

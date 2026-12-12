@@ -99,10 +99,12 @@ def main():
     ap.add_argument("--model-dir", required=True, help="Checkpoint directory containing model.safetensors.index.json")
     ap.add_argument("--out-probe", required=True, help="Output P11P1201 binary probe weights")
     ap.add_argument("--out-hot64", required=True, help="Output JSON of per-layer Top-64 energy rankings")
-    ap.add_argument("--rank", type=int, default=32)
+    ap.add_argument("--rank", type=int, default=32, help="Bilinear projection rank (1..64; kernel launches 64 threads)")
     ap.add_argument("--hot-k", type=int, default=64)
     ap.add_argument("--epochs", type=int, default=18)
     args = ap.parse_args()
+    if args.rank < 1 or args.rank > 64:
+        raise ValueError(f"--rank must be in 1..64 to match 64-thread probe kernel (got {args.rank})")
 
     t0 = time.time()
     with open(args.hist_dump, "rb") as f:
@@ -223,6 +225,7 @@ def main():
 
     a_bf16 = best_state["a_proj"].to(torch.bfloat16).contiguous().view(torch.uint16).numpy()
     b_bf16 = best_state["b_proj"].to(torch.bfloat16).contiguous().view(torch.uint16).numpy()
+    expected_bytes = 32 + 2 * args.rank * d_dim * 2 + 64 * (args.rank + 7) * 4 + 64 * 4 + 64 * 4 + 4
     with open(args.out_probe, "wb") as f:
         hdr = bytearray(32)
         hdr[0:8] = b"P11P1201"
@@ -234,8 +237,11 @@ def main():
         f.write(best_state["fc1.bias"].float().contiguous().numpy().tobytes())
         f.write(best_state["fc2.weight"].float().contiguous().numpy().reshape(64).tobytes())
         f.write(struct.pack("<f", float(best_state["fc2.bias"].float().item())))
+    actual_bytes = pathlib.Path(args.out_probe).stat().st_size
+    if actual_bytes != expected_bytes:
+        raise RuntimeError(f"P11P1201 byte-count mismatch: wrote {actual_bytes}, expected {expected_bytes}")
 
-    print(f"[igdrem] Saved {args.out_probe} | held-out AUROC {conf_auroc:.4f} -> {best_auroc:.4f} in {time.time()-t0:.1f}s")
+    print(f"[igdrem] Saved {args.out_probe} ({actual_bytes} bytes, rank={args.rank}, D={d_dim}) | held-out AUROC {conf_auroc:.4f} -> {best_auroc:.4f} in {time.time()-t0:.1f}s")
 
 
 if __name__ == "__main__":

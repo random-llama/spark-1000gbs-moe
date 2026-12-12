@@ -1,3 +1,5 @@
+diff --git a/zig/kernels/cuda/dsv41/rdma_gather.cu b/zig/kernels/cuda/dsv41/rdma_gather.cu
+index 91f37436f..6816439c7 100644
 --- a/zig/kernels/cuda/dsv41/rdma_gather.cu
 +++ b/zig/kernels/cuda/dsv41/rdma_gather.cu
 @@ -8,6 +8,8 @@
@@ -9,7 +11,7 @@
  
  namespace {
  constexpr int STAGE_THREADS = 512;
-@@ -121,17 +123,61 @@
+@@ -121,17 +123,61 @@ extern "C" __global__ void __launch_bounds__(STAGE_THREADS) dsv41_rdma_stage(con
  
  
  // Wait for every peer's flag at this sequence, then copy the slots (and this rank's own source) out in rank order.
@@ -76,7 +78,7 @@
      const uint64_t t2 = now_ns();
      for (int p = 0; p < world; ++p) {
          float4* out = dst + (size_t)p * n4;
-@@ -184,14 +230,13 @@
+@@ -184,14 +230,13 @@ struct Dsts {
  // slice was written by the staging kernel).
  extern "C" __global__ void __launch_bounds__(COLLECT_THREADS) dsv41_rdma_collect_into(Dsts d, int rows,
          const char* recv_ring, const uint64_t* flags, const uint64_t* seq, int rank, int world, int slots,
@@ -95,7 +97,7 @@
      const uint64_t t2 = now_ns();
      const int stride = gridDim.x * blockDim.x;
      for (int p = 0; p < world; ++p) {
-@@ -226,3 +271,269 @@
+@@ -226,3 +271,269 @@ extern "C" __global__ void __launch_bounds__(COLLECT_THREADS) dsv41_rdma_collect
      }
  }
  
@@ -365,133 +367,190 @@
 +        }
 +    }
 +}
+diff --git a/zig/kernels/cuda/dsv41_ops.cu b/zig/kernels/cuda/dsv41_ops.cu
+index 41963845e..b3c65ff26 100644
 --- a/zig/kernels/cuda/dsv41_ops.cu
 +++ b/zig/kernels/cuda/dsv41_ops.cu
-@@ -361,6 +361,119 @@
+@@ -361,6 +361,175 @@ extern "C" __global__ void tf_ds_copy_rows16_kernel(const uint4* src, unsigned l
  // A greedy row's token as sampling.argmax takes it on the host (best = 0; best = i where row[i] > row[best]): the
  // first index of the largest value, a NaN never larger, and 0 when the row's first value is NaN. logits [rows, n] fp32
  // (row stride ld), out [rows] u32; a row a block (1024 threads).
 +
-+// BEAST Phase 4: Single-pass float4 warp-shuffle exact local top-64 over a rank's vocabulary shard.
-+// Grid: (rows, 1, 1), Block: (1024, 1, 1) (32 warps).
-+// Reads logits ONCE (vs 9x in radix select), ZERO atomicAdd, warp-shuffle 32->1 + 32->1!
-+extern "C" __global__ void __launch_bounds__(1024) tf_ds_local_topk64_kernel(
-+        const float* __restrict__ logits, unsigned long long ld, int n, int vocab_lo, float* __restrict__ out_pairs)
-+{
-+    const float* row = logits + (unsigned long long)blockIdx.x * ld;
-+    const int tid = threadIdx.x;
-+    const int lane = tid & 31;
-+    const int warp = tid >> 5;
-+    const float ninf = -__int_as_float(0x7f800000);
++// Derived from Robert Hattala / Random Llama Software, LLC (2026). Apache-2.0.
++// See NOTICE. Modified for the audit. Refill exhausted per-thread lists,
++// preserving the original comparison order. Requires one block of 1024 threads
++// per row. Rows must be float4-aligned, as in the original.
++template <int L>
++__device__ __forceinline__ void insert_below_cut(float raw, unsigned id,
++                                                 float cut, unsigned last,
++                                                 float (&values)[L],
++                                                 unsigned (&ids)[L],
++                                                 float ninf) {
++  const float x = (raw == raw) ? raw : ninf;
++  if (x > cut || (x == cut && id <= last)) return;
++  int i = L - 1;
++  if (x < values[i] || (x == values[i] && id >= ids[i])) return;
++  while (i > 0 &&
++         (x > values[i - 1] || (x == values[i - 1] && id < ids[i - 1]))) {
++    values[i] = values[i - 1];
++    ids[i] = ids[i - 1];
++    --i;
++  }
++  values[i] = x;
++  ids[i] = id;
++}
++// BEAST Phase 4: Float4 warp-shuffle local top-64 with refill over a rank's
++// vocabulary shard. Grid: (rows, 1, 1), Block: (1024, 1, 1) (32 warps). Reads
++// logits ONCE (vs 9x in radix select), ZERO atomicAdd, warp-shuffle 32->1 +
++// 32->1!
++extern "C" __global__ void __launch_bounds__(1024)
++    tf_ds_local_topk64_kernel(const float* __restrict__ logits,
++                              unsigned long long ld, int n, int vocab_lo,
++                              float* __restrict__ out_pairs) {
++  const float* row = logits + (unsigned long long)blockIdx.x * ld;
++  const int tid = threadIdx.x;
++  const int lane = tid & 31;
++  const int warp = tid >> 5;
++  const float ninf = -__int_as_float(0x7f800000);
 +
-+    __shared__ float w_val[32];
-+    __shared__ unsigned int w_id[32];
-+    __shared__ float s_top_val[64];
-+    __shared__ unsigned int s_top_id[64];
++  __shared__ float w_val[32];
++  __shared__ unsigned int w_id[32];
++  __shared__ float s_top_val[64];
++  __shared__ unsigned int s_top_id[64];
 +
-+    constexpr int LOC = 4;
-+    float lv[LOC];
-+    unsigned int li[LOC];
++  constexpr int LOC = 4;
++  float lv[LOC];
++  unsigned int li[LOC];
 +#pragma unroll
-+    for (int k = 0; k < LOC; ++k) {
-+        lv[k] = ninf;
-+        li[k] = 0x7fffffffu;
-+    }
++  for (int k = 0; k < LOC; ++k) {
++    lv[k] = ninf;
++    li[k] = 0x7fffffffu;
++  }
 +
-+    const int n4 = n & ~3;
-+    for (int c = tid * 4; c < n4; c += 1024 * 4) {
-+        const float4 v4 = *reinterpret_cast<const float4*>(row + c);
-+        const float raw[4] = { v4.x, v4.y, v4.z, v4.w };
++  const int n4 = n & ~3;
++  for (int c = tid * 4; c < n4; c += 1024 * 4) {
++    const float4 v4 = *reinterpret_cast<const float4*>(row + c);
++    const float raw[4] = {v4.x, v4.y, v4.z, v4.w};
 +#pragma unroll
-+        for (int j = 0; j < 4; ++j) {
-+            const float v = (raw[j] == raw[j]) ? raw[j] : ninf;
-+            const unsigned int gid = (unsigned int)(vocab_lo + c + j);
-+            if (v > lv[LOC - 1] || (v == lv[LOC - 1] && gid < li[LOC - 1])) {
-+                int pos = LOC - 1;
-+                while (pos > 0 && (v > lv[pos - 1] || (v == lv[pos - 1] && gid < li[pos - 1]))) {
-+                    lv[pos] = lv[pos - 1];
-+                    li[pos] = li[pos - 1];
-+                    --pos;
-+                }
-+                lv[pos] = v;
-+                li[pos] = gid;
-+            }
++    for (int j = 0; j < 4; ++j) {
++      const float v = (raw[j] == raw[j]) ? raw[j] : ninf;
++      const unsigned int gid = (unsigned int)(vocab_lo + c + j);
++      if (v > lv[LOC - 1] || (v == lv[LOC - 1] && gid < li[LOC - 1])) {
++        int pos = LOC - 1;
++        while (pos > 0 &&
++               (v > lv[pos - 1] || (v == lv[pos - 1] && gid < li[pos - 1]))) {
++          lv[pos] = lv[pos - 1];
++          li[pos] = li[pos - 1];
++          --pos;
 +        }
++        lv[pos] = v;
++        li[pos] = gid;
++      }
 +    }
-+    for (int c = n4 + tid; c < n; c += 1024) {
-+        const float r0 = row[c];
-+        const float v = (r0 == r0) ? r0 : ninf;
-+        const unsigned int gid = (unsigned int)(vocab_lo + c);
-+        if (v > lv[LOC - 1] || (v == lv[LOC - 1] && gid < li[LOC - 1])) {
-+            int pos = LOC - 1;
-+            while (pos > 0 && (v > lv[pos - 1] || (v == lv[pos - 1] && gid < li[pos - 1]))) {
-+                lv[pos] = lv[pos - 1];
-+                li[pos] = li[pos - 1];
-+                --pos;
-+            }
-+            lv[pos] = v;
-+            li[pos] = gid;
-+        }
++  }
++  for (int c = n4 + tid; c < n; c += 1024) {
++    const float r0 = row[c];
++    const float v = (r0 == r0) ? r0 : ninf;
++    const unsigned int gid = (unsigned int)(vocab_lo + c);
++    if (v > lv[LOC - 1] || (v == lv[LOC - 1] && gid < li[LOC - 1])) {
++      int pos = LOC - 1;
++      while (pos > 0 &&
++             (v > lv[pos - 1] || (v == lv[pos - 1] && gid < li[pos - 1]))) {
++        lv[pos] = lv[pos - 1];
++        li[pos] = li[pos - 1];
++        --pos;
++      }
++      lv[pos] = v;
++      li[pos] = gid;
 +    }
++  }
 +
-+    int cur = 0;
-+    const int kmax = n < 64 ? n : 64;
-+    for (int k = 0; k < kmax; ++k) {
-+        float v = (cur < LOC) ? lv[cur] : ninf;
-+        unsigned int id = (cur < LOC) ? li[cur] : 0x7fffffffu;
++  int cur = 0;
++  const int kmax = n < 64 ? n : 64;
++  for (int k = 0; k < kmax; ++k) {
++    float v = (cur < LOC) ? lv[cur] : ninf;
++    unsigned int id = (cur < LOC) ? li[cur] : 0x7fffffffu;
 +
 +#pragma unroll
-+        for (int off = 16; off > 0; off >>= 1) {
-+            const float bv = __shfl_down_sync(0xffffffffu, v, off);
-+            const unsigned int bi = __shfl_down_sync(0xffffffffu, id, off);
-+            if (bv > v || (bv == v && bi < id)) { v = bv; id = bi; }
-+        }
-+        if (lane == 0) {
-+            w_val[warp] = v;
-+            w_id[warp] = id;
-+        }
-+        __syncthreads();
++    for (int off = 16; off > 0; off >>= 1) {
++      const float bv = __shfl_down_sync(0xffffffffu, v, off);
++      const unsigned int bi = __shfl_down_sync(0xffffffffu, id, off);
++      if (bv > v || (bv == v && bi < id)) {
++        v = bv;
++        id = bi;
++      }
++    }
++    if (lane == 0) {
++      w_val[warp] = v;
++      w_id[warp] = id;
++    }
++    __syncthreads();
 +
-+        if (warp == 0) {
-+            float bv = w_val[lane];
-+            unsigned int bi = w_id[lane];
++    if (warp == 0) {
++      float bv = w_val[lane];
++      unsigned int bi = w_id[lane];
 +#pragma unroll
-+            for (int off = 16; off > 0; off >>= 1) {
-+                const float ov = __shfl_down_sync(0xffffffffu, bv, off);
-+                const unsigned int oi = __shfl_down_sync(0xffffffffu, bi, off);
-+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-+            }
-+            if (lane == 0) {
-+                s_top_val[k] = bv;
-+                s_top_id[k] = bi;
-+            }
++      for (int off = 16; off > 0; off >>= 1) {
++        const float ov = __shfl_down_sync(0xffffffffu, bv, off);
++        const unsigned int oi = __shfl_down_sync(0xffffffffu, bi, off);
++        if (ov > bv || (ov == bv && oi < bi)) {
++          bv = ov;
++          bi = oi;
 +        }
-+        __syncthreads();
-+        if (cur < LOC && li[cur] == s_top_id[k]) {
-+            ++cur;
-+        }
++      }
++      if (lane == 0) {
++        s_top_val[k] = bv;
++        s_top_id[k] = bi;
++      }
 +    }
++    __syncthreads();
++    if (cur < LOC && li[cur] == s_top_id[k]) {
++      ++cur;
++      // A lane may own more than LOC winners. After its fourth winner
++      // rescan just that lane's shard, excluding keys at or ahead of it.
++      if (cur == LOC && k + 1 < kmax) {
++        const float cut = lv[LOC - 1];
++        const unsigned last = li[LOC - 1];
++#pragma unroll
++        for (int i = 0; i < LOC; i++) {
++          lv[i] = ninf;
++          li[i] = 0x7fffffffu;
++        }
++        for (int c = tid * 4; c < n4; c += 4096) {
++          const float4 pack = *reinterpret_cast<const float4*>(row + c);
++          const float a[4] = {pack.x, pack.y, pack.z, pack.w};
++#pragma unroll
++          for (int j = 0; j < 4; j++)
++            insert_below_cut(a[j], (unsigned)(vocab_lo + c + j), cut, last, lv,
++                             li, ninf);
++        }
++        for (int c = n4 + tid; c < n; c += 1024)
++          insert_below_cut(row[c], (unsigned)(vocab_lo + c), cut, last, lv, li,
++                           ninf);
++        cur = 0;
++      }
++    }
++  }
 +
-+    float* o = out_pairs + (unsigned long long)blockIdx.x * 128;
-+    if (tid < 64) {
-+        if (tid < kmax) {
-+            o[2 * tid] = s_top_val[tid];
-+            o[2 * tid + 1] = __uint_as_float(s_top_id[tid]);
-+        } else {
-+            o[2 * tid] = ninf;
-+            o[2 * tid + 1] = __uint_as_float(0x7fffffffu);
-+        }
++  float* o = out_pairs + (unsigned long long)blockIdx.x * 128;
++  if (tid < 64) {
++    if (tid < kmax) {
++      o[2 * tid] = s_top_val[tid];
++      o[2 * tid + 1] = __uint_as_float(s_top_id[tid]);
++    } else {
++      o[2 * tid] = ninf;
++      o[2 * tid + 1] = __uint_as_float(0x7fffffffu);
 +    }
++  }
 +}
 +
  extern "C" __global__ void __launch_bounds__(1024) tf_ds_argmax_rows_kernel(const float* logits, unsigned long long ld,
                                                                               int n, unsigned* out) {
      const float* row = logits + (unsigned long long)blockIdx.x * ld;
-@@ -511,3 +624,1819 @@
-         out[i] = ty == 1 ? rows[(long long)row_of[t] * dim + c] : ty == 0 ? start[c] : ty == 2 ? newline[c] : end[c];
-     }
+@@ -576,3 +745,2012 @@ extern "C" __global__ void tf_ds_keys_rebase_kernel(long long* keys, long long l
+     if (0xFFFFFFFFull - (key & 0xFFFFFFFFull) >= (unsigned long long)n) return;
+     *p = (long long)(key - (unsigned long long)c0);
  }
-+
 +
 +// ==============================================================================
 +// BEAST Phase 5A.1: Anchor-Exact Budgeted MoE Pre-Filter (1 CTA x 256 threads, CUDA-Graph-safe, 0 spills)
@@ -1609,6 +1668,13 @@
 +    __shared__ __align__(16) int32_t s_depth[32];
 +
 +    const int tid = threadIdx.x; // 0..63
++    if (rank <= 0 || rank > 64) {
++        if (tid == 0) {
++            if (out_r2 != nullptr) *out_r2 = (r1 > 0) ? r1 : 1;
++            if (out_alive_mask != nullptr) *out_alive_mask = 0xFFFFFFFFu;
++        }
++        return;
++    }
 +    const int in_dim = rank + 7;
 +    const float inv_sqrt_r = rsqrtf((float)rank);
 +    const int max_d = (n_draft < 31) ? n_draft : 31;
@@ -1719,7 +1785,6 @@
 +    __shared__ __align__(16) int32_t s_red_k[8];
 +    __shared__ __align__(16) uint64_t s_amask;
 +    __shared__ __align__(16) uint32_t s_mask;
-+    __shared__ __align__(16) int32_t s_row0_best;
 +
 +    const int tid = threadIdx.x;
 +    const bool do_coal = (coalesce_mode > 0 && R >= 1 && R <= 32 && top_k > 0 && top_k <= 8);
@@ -1731,17 +1796,6 @@
 +        }
 +        s_mask = m;
 +        s_amask = (d_anchor_mask != nullptr) ? (*d_anchor_mask | 1ULL) : 1ULL;
-+        int best_k = 0;
-+        float best_w = -1e30f;
-+        for (int k = 0; k < top_k && k < 8; ++k) {
-+            const float wk = wts[k];
-+            if (wk > best_w) {
-+                best_w = wk;
-+                best_k = k;
-+            }
-+        }
-+        const int bp = pick[best_k];
-+        s_row0_best = (bp >= 0 && bp < 384) ? bp : 0;
 +    }
 +    if (do_bitplane > 0 || do_coal) {
 +        for (int e = tid; e < 384; e += 256) {
@@ -1766,7 +1820,6 @@
 +
 +    const uint32_t alive_mask = s_mask;
 +    const uint64_t amask = s_amask;
-+    const int32_t r0_best = s_row0_best;
 +    const int total = R * top_k;
 +
 +    // Pass 1: Apply patched IG-DREM dead-row mask (pick=-1, wts=0.0f -> zero members overflow!) AND mark mandatory experts in s_mand[384]
@@ -1801,8 +1854,8 @@
 +    }
 +    __syncthreads();
 +
-+    // Pass 2: Free-Ride Coalescing (unscaled a = 1.0 kept weights; unshared weak tails -> (-1, 0.0f),
-+    //         natively skipped by decode_prep_kernel & grouped_cp_kernel with 0 members[maxu, R] overflow!)
++    // Pass 2: Row-local Anchor keep (invariant under neighbor edits / row permutation) +
++    //         Speculative Free-Ride Coalescing (unscaled a = 1.0 kept weights; unshared weak tails -> (-1, 0.0f))
 +    //         AND accumulate HotBP hits/mass strictly over surviving (w > 0.0f) experts!
 +    for (int idx = tid; idx < total; idx += 256) {
 +        const int r = idx / top_k;
@@ -1810,10 +1863,24 @@
 +        const int pos = r * slots + k;
 +        const bool alive = (r >= 32) ? true : ((alive_mask & (1u << r)) != 0u);
 +        if (!alive) continue;
++        const bool is_anchor = (r < 64) ? (((amask >> r) & 1ULL) != 0ULL) : (r == 0);
 +        int eid = pick[pos];
 +        float w = wts[pos];
 +        if (do_coal && eid >= 0 && eid < 384) {
-+            if (s_mand[eid] == 0u) {
++            bool keep_slot = false;
++            if (is_anchor) {
++                const float wk = s_row_w[r][k];
++                int rank = 0;
++                for (int j = 0; j < top_k; ++j) {
++                    const float wj = s_row_w[r][j];
++                    if (wj > wk || (wj == wk && j < k)) ++rank;
++                }
++                const float w_norm = wk / s_row_sum[r];
++                keep_slot = (rank < coal_anchor_min || w_norm >= coalesce_tau_r0);
++            } else {
++                keep_slot = (s_mand[eid] != 0u);
++            }
++            if (!keep_slot) {
 +                eid = -1;
 +                w = 0.0f;
 +                pick[pos] = -1;
@@ -1821,10 +1888,9 @@
 +            }
 +        }
 +        if (do_bitplane > 0 && hot_shadow_map != nullptr && w > 0.0f && eid >= 0 && eid < 384) {
-+            const bool is_anchor = (r < 64) ? (((amask >> r) & 1ULL) != 0ULL) : (r == 0);
-+            const bool prot_hi = (r == 0) ||
++            const bool prot_hi = is_anchor ||
 +                                 (do_bitplane == 2 && r == 1 && k < 3) ||
-+                                 (do_bitplane == 3 && (is_anchor || (r == 1 && k < 4)));
++                                 (do_bitplane == 3 && r == 1 && k < 4);
 +            const float prio = prot_hi ? 10.0f : ((k == 0) ? 2.0f : 1.0f);
 +            atomicAdd(&s_mass[eid], prio * w);
 +            atomicAdd(&s_hits[eid], 1);
@@ -1832,14 +1898,15 @@
 +    }
 +    __syncthreads();
 +
-+    // Pass 3: HotBP 1/2/3 shadow rewrite + optional pick6/wts6 pack
++    // Pass 3: Multi-anchor-safe HotBP 1/2/3 shadow rewrite + optional pick6/wts6 pack
 +    for (int idx = tid; idx < total; idx += 256) {
 +        const int r = idx / top_k;
 +        const int k = idx - r * top_k;
 +        const int pos = r * slots + k;
 +        int eid = pick[pos];
 +        const float w = wts[pos];
-+        if (do_bitplane > 0 && hot_shadow_map != nullptr && R > 1 && r > 0 && w > 0.0f) {
++        const bool is_anchor = (r < 64) ? (((amask >> r) & 1ULL) != 0ULL) : (r == 0);
++        if (do_bitplane > 0 && hot_shadow_map != nullptr && R > 1 && !is_anchor && w > 0.0f) {
 +            const bool prot = (do_bitplane == 1) ? (k == 0) :
 +                              ((do_bitplane == 2) ? (r == 1 && k < 3) : (r == 1 && k < 4));
 +            if (!prot) {
@@ -2307,9 +2374,197 @@
 +        outs[lay][col] = *reinterpret_cast<const uint16_t*>(&out_bf);
 +    }
 +}
++
++
++// ============================================================================
++// BEAST Audit Fast-Path: Packed-Tally Coupled MoE Routing (top_k == 6, R <= 32, coalesce_mode > 0)
++// Derived from fast.cuh (28-30 regs, 0 spills, 1600 B SMEM, bit-exact with general kernel).
++// Strictly guarded at dispatch for top_k == 6 && slots >= 6 && R >= 1 && R <= 32 && coalesce_mode > 0.
++// ============================================================================
++extern "C" __global__ void __launch_bounds__(256) dsv41_p13_igdrem_bitplane_fast6_kernel(
++    int32_t* __restrict__ pick,
++    float* __restrict__ wts,
++    const int32_t* __restrict__ hot_shadow_map,
++    const uint32_t* __restrict__ d_alive_mask,
++    int32_t* __restrict__ pick6_out,
++    float* __restrict__ wts6_out,
++    const uint64_t* __restrict__ d_anchor_mask,
++    int R, int slots, int top_k,
++    int do_igdrem,
++    int do_bitplane,
++    float tau_full_3bpw_mass,
++    int coalesce_mode,
++    float coalesce_tau_r0,
++    float coalesce_tau_spec,
++    int coal_anchor_min,
++    int coal_spec_min,
++    unsigned long long* __restrict__ d_coal_stats
++) {
++    (void)top_k;
++    (void)coalesce_mode;
++    __shared__ __align__(16) uint32_t s_tally[384];
++    __shared__ __align__(16) uint32_t s_meta[16];
++    const int tid = threadIdx.x;
++
++    for (int e = tid; e < 384; e += 256) s_tally[e] = 0u;
++    if (tid == 0) {
++        uint32_t m = 0xFFFFFFFFu;
++        if (do_igdrem && d_alive_mask != nullptr) m = (*d_alive_mask) | 1u;
++        const uint64_t am = (d_anchor_mask != nullptr) ? (*d_anchor_mask | 1ULL) : 1ULL;
++        s_meta[0] = m;
++        s_meta[1] = static_cast<uint32_t>(am & 0xFFFFFFFFULL);
++        s_meta[2] = static_cast<uint32_t>(am >> 32);
++    }
++    __syncthreads();
++
++    const uint32_t alive_mask = s_meta[0];
++    const uint64_t amask = static_cast<uint64_t>(s_meta[1]) | (static_cast<uint64_t>(s_meta[2]) << 32);
++
++    int32_t e_reg[6];
++    float w_reg[6];
++    unsigned char mand_reg[6];
++    bool alive = false;
++    bool is_anchor = false;
++
++    if (tid < R) {
++        const int r = tid;
++        alive = ((alive_mask & (1u << r)) != 0u);
++        is_anchor = (((amask >> r) & 1ULL) != 0ULL);
++        const int base = r * slots;
++        if (!alive) {
++            #pragma unroll
++            for (int k = 0; k < 6; ++k) {
++                e_reg[k] = -1;
++                w_reg[k] = 0.0f;
++                mand_reg[k] = 0;
++                pick[base + k] = -1;
++                wts[base + k] = 0.0f;
++            }
++        } else {
++            float rsum = 0.0f;
++            #pragma unroll
++            for (int k = 0; k < 6; ++k) {
++                e_reg[k] = pick[base + k];
++                w_reg[k] = wts[base + k];
++                if (w_reg[k] > 0.0f) rsum += w_reg[k];
++            }
++            const float inv_sum = 1.0f / ((rsum > 1e-8f) ? rsum : 1.0f);
++            const int min_k = is_anchor ? coal_anchor_min : coal_spec_min;
++            const float tau = is_anchor ? coalesce_tau_r0 : coalesce_tau_spec;
++            #pragma unroll
++            for (int k = 0; k < 6; ++k) {
++                const int eid = e_reg[k];
++                unsigned char m = 0;
++                if (eid >= 0 && eid < 384) {
++                    const float wk = w_reg[k];
++                    int rk = 0;
++                    #pragma unroll
++                    for (int j = 0; j < 6; ++j) {
++                        if (w_reg[j] > wk || (w_reg[j] == wk && j < k)) ++rk;
++                    }
++                    m = (rk < min_k || (wk * inv_sum) >= tau) ? 1 : 0;
++                    atomicOr(&s_tally[eid], m ? 3u : 1u);
++                }
++                mand_reg[k] = m;
++            }
++        }
++    }
++    __syncthreads();
++
++    if (tid < R && alive) {
++        const int r = tid;
++        const int base = r * slots;
++        #pragma unroll
++        for (int k = 0; k < 6; ++k) {
++            int eid = e_reg[k];
++            float w = w_reg[k];
++            if (eid >= 0 && eid < 384) {
++                const bool keep_slot = is_anchor ? (mand_reg[k] != 0) : ((s_tally[eid] & 2u) != 0u);
++                if (!keep_slot) {
++                    eid = -1;
++                    w = 0.0f;
++                    e_reg[k] = -1;
++                    w_reg[k] = 0.0f;
++                    pick[base + k] = -1;
++                    wts[base + k] = 0.0f;
++                } else if (do_bitplane > 0 && hot_shadow_map != nullptr && w > 0.0f) {
++                    atomicAdd(&s_tally[eid], 1u << 20);
++                }
++            }
++        }
++    }
++    __syncthreads();
++
++    if (tid < R) {
++        const int r = tid;
++        const int base = r * slots;
++        const int p6 = r * 6;
++        #pragma unroll
++        for (int k = 0; k < 6; ++k) {
++            int eid = e_reg[k];
++            const float w = w_reg[k];
++            if (alive && do_bitplane > 0 && hot_shadow_map != nullptr && R > 1 && !is_anchor && w > 0.0f && eid >= 0 && eid < 384) {
++                const bool prot = (do_bitplane == 1) ? (k == 0) :
++                                  ((do_bitplane == 2) ? (r == 1 && k < 3) : (r == 1 && k < 4));
++                if (!prot) {
++                    const uint32_t hits = s_tally[eid] >> 20;
++                    if (hits == 1u) {
++                        const float prio = (k == 0) ? 2.0f : 1.0f;
++                        if (prio * w < tau_full_3bpw_mass) {
++                            const int sh_id = hot_shadow_map[eid];
++                            if (sh_id >= 384) {
++                                eid = sh_id;
++                                pick[base + k] = eid;
++                            }
++                        }
++                    }
++                }
++            }
++            if (pick6_out != nullptr && wts6_out != nullptr) {
++                pick6_out[p6 + k] = eid;
++                wts6_out[p6 + k] = w;
++            }
++        }
++    }
++
++    if (d_coal_stats != nullptr) {
++        int lo = 0, lk = 0;
++        for (int e = tid; e < 384; e += 256) {
++            const uint32_t t = s_tally[e];
++            lo += (int)(t & 1u);
++            lk += (int)((t >> 1) & 1u);
++        }
++        #pragma unroll
++        for (int off = 16; off > 0; off >>= 1) {
++            lo += __shfl_down_sync(0xFFFFFFFFu, lo, off);
++            lk += __shfl_down_sync(0xFFFFFFFFu, lk, off);
++        }
++        const int wid = tid >> 5;
++        const int lane = tid & 31;
++        if (lane == 0) s_meta[3 + wid] = static_cast<uint32_t>(lo | (lk << 16));
++        __syncthreads();
++        if (wid == 0) {
++            const uint32_t p = (lane < 8) ? s_meta[3 + lane] : 0u;
++            int vo = static_cast<int>(p & 0xFFFFu);
++            int vk = static_cast<int>(p >> 16);
++            #pragma unroll
++            for (int off = 4; off > 0; off >>= 1) {
++                vo += __shfl_down_sync(0xFFFFFFFFu, vo, off);
++                vk += __shfl_down_sync(0xFFFFFFFFu, vk, off);
++            }
++            if (lane == 0) {
++                atomicAdd(&d_coal_stats[0], 1ULL);
++                atomicAdd(&d_coal_stats[1], static_cast<unsigned long long>(vo));
++                atomicAdd(&d_coal_stats[2], static_cast<unsigned long long>(vk));
++            }
++        }
++    }
++}
+diff --git a/zig/src/core/lanes/accept.zig b/zig/src/core/lanes/accept.zig
+index 1d175eb13..25d2388fe 100644
 --- a/zig/src/core/lanes/accept.zig
 +++ b/zig/src/core/lanes/accept.zig
-@@ -46,7 +46,7 @@
+@@ -46,7 +46,7 @@ pub fn acceptPath(gpa: Allocator, tokens: []const u32, parents: []const i32, pic
          const want = picks[at];
          var next: ?u32 = null;
          for (parents, 0..) |q, row| {
@@ -2318,9 +2573,11 @@
                  next = @intCast(row);
                  break;
              }
+diff --git a/zig/src/core/lanes/config.zig b/zig/src/core/lanes/config.zig
+index 0a5d1fa76..a88051d86 100644
 --- a/zig/src/core/lanes/config.zig
 +++ b/zig/src/core/lanes/config.zig
-@@ -33,6 +33,9 @@
+@@ -34,6 +34,9 @@ pub const Model = struct {
      draft_probabilities: bool = false, // the head gives each drafted node's chance of landing
      draft_streams: bool = false, // the head drafts every stream of a shared round in one batch
      head_trees: bool = false, // the head drafts trees of lanes (DraftRequest.lanes) and holds them
@@ -2328,9 +2585,9 @@
 +    head_depth: u32 = 16,
 +    fill_lanes: u32 = 0,
      lane_costs: []const Cost = &.{}, // a lone stream's window ms by rows, up to its widest tree (timed at load)
+     lone_copies: bool = true, // a lone stream proposes copies (false: only streams in shared rounds do)
  };
- 
-@@ -118,6 +121,9 @@
+@@ -122,6 +125,9 @@ pub const Config = struct {
              .node_probabilities = m.draft_probabilities,
              .draft_streams = m.draft_streams,
              .head_trees = m.head_trees,
@@ -2340,20 +2597,24 @@
              .depth_prior = depth_prior,
              .family_costs = family_costs,
              .shared_costs = try alloc.extendCosts(gpa, timed.items, batch_rows),
+diff --git a/zig/src/core/lanes/engine.zig b/zig/src/core/lanes/engine.zig
+index 012f356da..79cc83dcd 100644
 --- a/zig/src/core/lanes/engine.zig
 +++ b/zig/src/core/lanes/engine.zig
-@@ -311,7 +311,7 @@
+@@ -209,7 +209,7 @@ pub const Engine = struct {
          s.priced = null;
          const a = e.arena.allocator();
          var plans = [_]Plan{try win.plan(e, s, copied)};
 -        if (plans[0].kind == .head and e.cfg.node_probabilities) try win.allocate(e, &plans);
 +        if (plans[0].kind == .head and e.cfg.node_probabilities and plans[0].parents == null) try win.allocate(e, &plans);
+         try win.constrain(e, &plans[0]);
          const plan = plans[0];
-         const early = e.cfg.family_mtp and s.drafts and plan.kind != .forced and e.cfg.speculate_early and plan.parents == null;
-         const windows = [_]be.Window{try win.build(e, plan, early)};
+         const early = e.cfg.family_mtp and s.drafts and plan.kind != .forced and e.cfg.speculate_early and plan.parents == null and s.grammar == null;
+diff --git a/zig/src/core/lanes/plan_lanes.zig b/zig/src/core/lanes/plan_lanes.zig
+index 4e0dea03a..a407b3dd8 100644
 --- a/zig/src/core/lanes/plan_lanes.zig
 +++ b/zig/src/core/lanes/plan_lanes.zig
-@@ -5,7 +5,7 @@
+@@ -5,7 +5,7 @@ const shape = @import("shape.zig");
  const Table = @import("table.zig").Table;
  
  /// Lane counts the planner weighs for a head tree (each at most the cap).
@@ -2362,12 +2623,14 @@
  
  /// The pick that keeps the head's chain and grafts copies onto it.
  pub const chain_grafts = sizes.len;
+diff --git a/zig/src/core/lanes/windows.zig b/zig/src/core/lanes/windows.zig
+index c44c29d27..06c2dc6a5 100644
 --- a/zig/src/core/lanes/windows.zig
 +++ b/zig/src/core/lanes/windows.zig
-@@ -174,7 +174,9 @@
+@@ -222,7 +222,9 @@ pub fn allocate(e: *Engine, plans: []Plan) !void {
          }
      }
-     const overhead = soloHeadOverhead(e.cfg.solo_head_overhead_ms, e.rule.overheadMs(plans.len), e.alone, plans.len, if (plans.len > 0) plans[0].kind else .none);
+     const overhead = soloHeadOverhead(e.cfg.solo_head_overhead_ms, e.rule.overheadMs(plans.len, anySampled(plans)), e.alone, plans.len, if (plans.len > 0) plans[0].kind else .none);
 -    const counts = try alloc.allocate(a, fixed, probs, &e.cfg.shared_costs, overhead, @max(plans.len, e.cfg.batch_rows));
 +    // BEAST Phase 17 Gate 1A: Use solo family_costs when plans.len == 1 (decoupled from C4/C8 shared_costs)
 +    const cost_tbl = if (plans.len == 1 and e.cfg.family_costs.get(6) != null) &e.cfg.family_costs else &e.cfg.shared_costs;
@@ -2375,7 +2638,7 @@
      for (plans, probs, counts) |*p, chances, c| {
          if (p.kind == .head) p.stream.granted = c;
          if (chances.len == 0 or c == chances.len) continue;
-@@ -184,9 +186,21 @@
+@@ -232,9 +234,21 @@ pub fn allocate(e: *Engine, plans: []Plan) !void {
              p.tokens = &.{};
              p.parents = null;
          } else if (p.parents) |parents| {
@@ -2400,9 +2663,11 @@
          } else if (p.held > 0) {
              p.held = c;
          } else p.tokens = p.tokens[0..c];
+diff --git a/zig/src/families/dsv41/cublas.zig b/zig/src/families/dsv41/cublas.zig
+index 497328031..381840b74 100644
 --- a/zig/src/families/dsv41/cublas.zig
 +++ b/zig/src/families/dsv41/cublas.zig
-@@ -26,10 +26,41 @@
+@@ -26,10 +26,41 @@ pub const Api = struct {
  };
  
  /// One handle bound to a stream, with torch's workspace size and math mode.
@@ -2444,7 +2709,7 @@
  
      /// torch's default cuBLAS workspace on this GPU (the recorded cublasSetWorkspace_v2 size).
      pub const workspace_bytes: usize = 32 << 20;
-@@ -47,15 +78,102 @@
+@@ -47,15 +78,102 @@ pub const Blas = struct {
          try b.check(api.cublasSetStream_v2(b.handle, stream.handle));
          try b.check(api.cublasSetWorkspace_v2(b.handle, workspace, workspace_bytes));
          try b.check(api.cublasSetMathMode(b.handle, default_math));
@@ -2547,7 +2812,7 @@
      fn check(_: *const Blas, s: Status) Error!void {
          if (s != 0) {
              std.log.err("cuBLAS status {d}", .{s});
-@@ -66,6 +184,14 @@
+@@ -66,6 +184,14 @@ pub const Blas = struct {
      /// nn.Linear without a bias of x bf16 [rows, k] and w bf16 [n, k]: out bf16 [rows, n], as torch issues it
      /// (cublasGemmEx: transa T, transb N, m = n, n = rows, lda = ldb = k, ldc = n, fp32 alpha 1 and beta 0, bf16
      /// operands, COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP; the recording's cuBLAS log for the vision MLP).
@@ -2562,9 +2827,11 @@
      pub fn linearBf16(b: *const Blas, x: u64, w: u64, out: u64, rows: usize, k: usize, n: usize) Error!void {
          const one: f32 = 1;
          const zero: f32 = 0;
+diff --git a/zig/src/families/dsv41/draft.zig b/zig/src/families/dsv41/draft.zig
+index 8f56d2cb6..3b55f1ef5 100644
 --- a/zig/src/families/dsv41/draft.zig
 +++ b/zig/src/families/dsv41/draft.zig
-@@ -43,7 +43,7 @@
+@@ -42,7 +42,7 @@ const pick_pad = 16;
  pub const ring_extra = 16;
  /// The stages (DSpark blocks) and a stream's block rows at most.
  pub const max_stages = 4;
@@ -2573,7 +2840,7 @@
  /// absorb_many's rows at most: every drafting stream's verify window (16 rows a round).
  pub const max_absorb = 64; // a round's drafting rows at most (round.max_rows)
  
-@@ -269,6 +269,56 @@
+@@ -241,6 +241,56 @@ pub const Drafter = struct {
      steps: usize = 0,
      drafts: [max_streams][max_block]i64 = undefined,
      confs: [max_streams][max_block]f32 = undefined,
@@ -2630,7 +2897,7 @@
  
      /// Every buffer for passes of up to max_rows rows and absorbs of up to a ring of rows; the Markov loop's cached
      /// bias rows (Markov.fill, at load as served) for rank s.rank of s.world.
-@@ -363,6 +413,39 @@
+@@ -335,6 +385,39 @@ pub const Drafter = struct {
              try e.s.synchronize(); // (the host table is freed next)
          }
          try dr.mk.fill(e.t, tok, k, cache, slot);
@@ -2670,7 +2937,7 @@
          dr.msc = .{
              .pv = try a.take(max_streams * dr.mk.n_part * 4),
              .pi = try a.take(max_streams * dr.mk.n_part * 4),
-@@ -391,6 +474,303 @@
+@@ -363,6 +446,303 @@ pub const Drafter = struct {
          dr.ao = try a.take(ring * hd * 2);
          dr.apos = try a.take(ring * 8);
          dr.arows = try a.take(ring * 8);
@@ -2974,7 +3241,7 @@
          return dr;
      }
  
-@@ -444,6 +824,11 @@
+@@ -416,6 +796,11 @@ pub const Drafter = struct {
          for (dr.ds.blocks, 0..) |lay, j| {
              try tri_norm.kvNormRope(e.t, dr.ak[j], lay.kv_norm, e.plain.cos, e.plain.sin, dr.apos, pool.rings[j], pool.slots * pool.ring, dr.arows, e.c.eps, true, e.c.rope_dim, dr.ao, n, e.c.head_dim);
          }
@@ -2986,7 +3253,7 @@
      }
  
      /// main_x = RMSNorm(main_proj @ taps) of n rows, then every stage's wkv of it (stage_kv: one group).
-@@ -471,6 +856,116 @@
+@@ -443,6 +828,116 @@ pub const Drafter = struct {
  
      /// BatchDraftGraph.run for N streams (tokens at positions q0 in slots): each stream's `steps` drafts and their
      /// confidences into drafts / confs. Each slot's rings hold its positions before q0 (absorbed).
@@ -3103,7 +3370,7 @@
      pub fn pass(dr: *Drafter, e: *const Engine, ch: *const Chunk, pool: *const Pool, tokens: []const i64, q0: []const i64, slots: []const i64, steps: usize, probe: ?Probe) !void {
          const N = tokens.len;
          const n = dr.n;
-@@ -478,9 +973,14 @@
+@@ -450,9 +945,14 @@ pub const Drafter = struct {
          if (N == 0 or N > max_streams or R > max_rows or q0.len != N or slots.len != N) return notPorted(@src());
          if (steps == 0 or steps > n) return error.BadDraftPass;
          // _body's index rows: ids [token, noise ...], positions q0 + j, window positions q0 - 1, ring bases
@@ -3121,7 +3388,7 @@
          for (0..N) |i| {
              if (slots[i] < 0 or slots[i] >= pool.slots) return error.BadSlot;
              for (0..n) |j| {
-@@ -490,29 +990,103 @@
+@@ -462,29 +962,103 @@ pub const Drafter = struct {
                  hv[2 * max_rows + r] = q0[i] - 1;
                  hv[3 * max_rows + r] = slots[i] * @as(i64, @intCast(pool.ring));
                  hv[4 * max_rows + r] = 0;
@@ -3235,7 +3502,7 @@
      }
  
      /// The pass's device work for N streams of `steps` drafts, from the rows' embeddings to the confidence head (its
-@@ -524,7 +1098,11 @@
+@@ -496,7 +1070,11 @@ pub const Drafter = struct {
          const R = N * n;
          const d = c.hidden;
          // the streams: every row's token embedding in each stream, pre (1, 0, 0, 0)
@@ -3248,7 +3515,7 @@
          // _stages_fused
          var h = dr.h;
          var spare = dr.h_alt;
-@@ -537,14 +1115,20 @@
+@@ -509,14 +1087,20 @@ pub const Drafter = struct {
              try Probe.check(probe, .attn_ring, j, pool.rings[j]);
              try dr.attention(e, ch, pool, j, R);
              try Probe.check(probe, .attn_out, j, dr.pa);
@@ -3271,7 +3538,7 @@
              try Probe.check(probe, .moe_gather, j, dr.gm);
              pending = dr.gm;
              std.mem.swap(u64, &pre, &pre_f);
-@@ -556,7 +1140,20 @@
+@@ -528,7 +1112,20 @@ pub const Drafter = struct {
          // the head on every row (this rank's columns: the Markov loop scores them without a gather)
          try tri_basic.collapse(t, h, pre, dr.xc, R, d);
          try tri_basic.rmsnorm(t, dr.xc, d, dr.ds.norm, dr.xn, d, c.eps, R, d);
@@ -3293,7 +3560,7 @@
          try Probe.check(probe, .local, S, dr.local);
          // the Markov loop: out [N, steps + 1], each stream's last token first
          const ts = steps + 1;
-@@ -602,6 +1199,9 @@
+@@ -574,6 +1171,9 @@ pub const Drafter = struct {
          const pos = dr.row(1);
          // attn_in(comp=False): wq_a and wkv, one group
          try prompt.grouped(e, ch, R, &.{ lay.wq_a, lay.wkv }, &.{ dr.x, dr.x }, &.{ c.hidden, c.hidden }, &.{ dr.qa, dr.ykv }, &.{ lay.wq_a.n, hd }, &.{ .bf16, .bf16 });
@@ -3303,7 +3570,7 @@
          // q_proj with rope (rot_q): q's RMSNorm writes wq_b's rotated rows; wq_b's epilogue applies q's RoPE
          const rot = [_]tri_norm.Rot{.{ .suh = lay.wq_b.suh, .h = dr.xhq }};
          try tri_norm.rmsnormRot(t, dr.qa, lay.wq_a.n, lay.q_norm, c.eps, &rot, dr.qr, lay.wq_a.n, R, lay.wq_a.n);
-@@ -667,6 +1267,13 @@
+@@ -639,6 +1239,13 @@ pub const Drafter = struct {
              try e.blas.xwT(dr.xf, dr.gate_f[j], dr.gl, R, c.hidden, ne);
          }
          try tri_norm.route(e.t, dr.gl, kc, lay.gate_b, dr.topk, c.routed_scaling, lay.experts.count - 1, dr.pick, dr.mw, R, ne, dr.slots_moe);
@@ -3317,7 +3584,7 @@
          // routed(): fewer than EXACT_ROWS rows take the decode window's fused path, more the chunk's (13+ streams)
          if (R < exl3_experts.exact_rows) return exl3_experts.decode(e.ex, e.s, lay.experts, dr.xsd, dr.x, c.hidden, dr.pick, dr.mw, dr.pm, R, c.swiglu_limit);
          try exl3_experts.prompt(e.ex, e.s, lay.experts, dr.xs, dr.x, c.hidden, dr.pick, dr.mw, dr.pm, R, c.swiglu_limit);
-@@ -691,10 +1298,13 @@
+@@ -663,10 +1270,13 @@ pub fn passSteps(n_streams: usize, slots: usize, drafts: usize, round_rows: usiz
  }
  
  /// The served ROUND_MS table (TF_DS_ROUND_MS unset): a round's forward ms by its rows, and DRAFT_MS.
@@ -3333,9 +3600,11 @@
  
  /// MultiDecoder._choose_k: the k in 0 .. kmax with the most expected tokens a millisecond (1 + the prefix survivals'
  /// sum, survival the sigmoid of each confidence, over the round's table cost with the other streams at their table
+diff --git a/zig/src/families/dsv41/engram.zig b/zig/src/families/dsv41/engram.zig
+index 540932484..c97d73c06 100644
 --- a/zig/src/families/dsv41/engram.zig
 +++ b/zig/src/families/dsv41/engram.zig
-@@ -125,6 +125,46 @@
+@@ -119,6 +119,46 @@ pub const Hasher = struct {
          }
      }
  
@@ -3382,6 +3651,8 @@
      fn comp(h: Hasher, id: i32) i64 {
          return if (id < 0) -1 else h.map[@intCast(id)];
      }
+diff --git a/zig/src/families/dsv41/engram_aio.zig b/zig/src/families/dsv41/engram_aio.zig
+index 65dc5493f..d73cc70f9 100644
 --- a/zig/src/families/dsv41/engram_aio.zig
 +++ b/zig/src/families/dsv41/engram_aio.zig
 @@ -1,10 +1,7 @@
@@ -3399,7 +3670,7 @@
  const std = @import("std");
  const linux = std.os.linux;
  const engram_io = @import("engram_io.zig");
-@@ -16,6 +13,253 @@
+@@ -16,6 +13,253 @@ pub const slot = 2 * block;
  const aio_context_t = usize;
  const cmd_pread: u16 = 0; // IOCB_CMD_PREAD
  
@@ -3653,7 +3924,7 @@
  /// struct iocb (linux/aio_abi.h, little-endian).
  const Iocb = extern struct {
      data: u64 = 0,
-@@ -38,26 +282,31 @@
+@@ -38,26 +282,31 @@ const IoEvent = extern struct { data: u64, obj: u64, res: i64, res2: i64 };
  fn ioSetup(n: u32, ctx: *aio_context_t) usize {
      return linux.syscall2(.io_setup, n, @intFromPtr(ctx));
  }
@@ -3691,7 +3962,7 @@
      failed: bool = false,
      touch: bool = false,
  };
-@@ -66,30 +315,58 @@
+@@ -66,30 +315,58 @@ pub const Aio = struct {
      gpa: std.mem.Allocator,
      io: std.Io,
      ctx: aio_context_t = 0,
@@ -3757,7 +4028,7 @@
          var it = a.batches.valueIterator();
          while (it.next()) |b| a.freeBatch(b.*);
          a.batches.deinit(a.gpa);
-@@ -105,44 +382,102 @@
+@@ -105,43 +382,101 @@ pub const Aio = struct {
      }
  
      fn freeBatch(a: *Aio, b: Batch) void {
@@ -3837,13 +4108,12 @@
 -    /// The submission (`mutex` held): rows `ids` of table `t`, a weight then a scale read each, copied into out_w /
 -    /// out_s as they complete when given (null: a touch). Returns the batch id.
      fn submitLocked(a: *Aio, t: engram_io.Table, ids: []const i64, out_w: ?[]u8, out_s: ?[]u8) !u64 {
--        // Refusal cannot allocate, advance the ring, or leave a batch that was never submitted.
-         for (ids) |id| if (id < 0 or @as(u64, @intCast(id)) >= t.rows) return error.RowOutOfRange;
 -        const reads = 2 * ids.len;
 -        if (reads > a.slots or reads >= 1 << 20) return error.TooManyRows;
 +        if (2 * ids.len > a.slots or 2 * ids.len >= 1 << 20) return error.TooManyRows;
          if (t.row_w + block > slot or t.row_s + block > slot) return error.RowTooWide;
-+
+-        for (ids) |x| if (x < 0 or @as(u64, @intCast(x)) >= t.rows) return error.RowOutOfRange; // before the batch allocates
++        for (ids) |id| if (id < 0 or @as(u64, @intCast(id)) >= t.rows) return error.RowOutOfRange; // before the batch allocates
          const fd_w = if (t.fd_wd >= 0) t.fd_wd else t.fd_w;
          const fd_s = if (t.fd_sd >= 0) t.fd_sd else t.fd_s;
 -        // the ring's slots [head, head + reads) must be free: reap until no live batch of the last lap holds them
@@ -3882,21 +4152,48 @@
          while (true) {
              var busy = false;
              for (a.live.items) |l| {
-@@ -157,57 +492,137 @@
+@@ -156,56 +491,136 @@ pub const Aio = struct {
              if (!busy) break;
              a.reap();
          }
--        try a.batches.ensureUnusedCapacity(a.gpa, 1);
--        try a.live.ensureUnusedCapacity(a.gpa, 1);
-+
-         const dst = try a.gpa.alloc(?[*]u8, reads);
-         errdefer a.gpa.free(dst);
-         const skew = try a.gpa.alloc(usize, reads);
-         errdefer a.gpa.free(skew);
-         const bytes = try a.gpa.alloc(usize, reads);
-         errdefer a.gpa.free(bytes);
 -        const id = a.next_id;
--        var b: Batch = .{ .first = a.head, .n = reads, .left = reads, .touch = out_w == null, .dst = dst, .skew = skew, .bytes = bytes };
+-        a.next_id += 1;
++        const dst = try a.gpa.alloc(?[*]u8, reads);
++        errdefer a.gpa.free(dst);
++        const skew = try a.gpa.alloc(usize, reads);
++        errdefer a.gpa.free(skew);
++        const bytes = try a.gpa.alloc(usize, reads);
++        errdefer a.gpa.free(bytes);
++
++        const use_cache_fill = (out_w != null and a.lru != null);
++        const cache_rows: []u64 = if (use_cache_fill) try a.gpa.alloc(u64, n_miss) else &.{};
++        errdefer if (use_cache_fill) a.gpa.free(cache_rows);
++        const cache_w_dst: []?[*]u8 = if (use_cache_fill) try a.gpa.alloc(?[*]u8, n_miss) else &.{};
++        errdefer if (use_cache_fill) a.gpa.free(cache_w_dst);
++        const cache_s_dst: []?[*]u8 = if (use_cache_fill) try a.gpa.alloc(?[*]u8, n_miss) else &.{};
++        errdefer if (use_cache_fill) a.gpa.free(cache_s_dst);
++        const pair_done: []u8 = if (use_cache_fill) try a.gpa.alloc(u8, n_miss) else &.{};
++        errdefer if (use_cache_fill) a.gpa.free(pair_done);
++        if (use_cache_fill) @memset(pair_done, 0);
+         var b: Batch = .{
+             .first = a.head,
+             .n = reads,
+             .left = reads,
+             .touch = out_w == null,
+-            .dst = try a.gpa.alloc(?[*]u8, reads),
+-            .skew = try a.gpa.alloc(usize, reads),
+-            .bytes = try a.gpa.alloc(usize, reads),
++            .dst = dst,
++            .skew = skew,
++            .bytes = bytes,
++            .cache_fd = fd_w,
++            .cache_rows = cache_rows,
++            .cache_w_dst = cache_w_dst,
++            .cache_s_dst = cache_s_dst,
++            .cache_row_w = t.row_w,
++            .cache_row_s = t.row_s,
++            .pair_done = pair_done,
+         };
 -        const cbs = try a.gpa.alloc(Iocb, reads);
 -        defer a.gpa.free(cbs);
 -        const ptrs = try a.gpa.alloc(*Iocb, reads);
@@ -3905,8 +4202,7 @@
 -            const i = j >> 1;
 -            const sc = j & 1 == 1;
 -            const rb = if (sc) t.row_s else t.row_w;
--            const row: u64 = @intCast(ids[i]);
--            if (row >= t.rows) return error.RowOutOfRange;
+-            const row: u64 = @intCast(ids[i]); // checked above
 -            const off = (if (sc) t.base_s else t.base_w) + row * rb;
 -            const lo = std.mem.alignBackward(u64, off, block);
 -            b.skew[j] = @intCast(off - lo);
@@ -3922,10 +4218,9 @@
 -            };
 -            ptrs[j] = &cbs[j];
 -        }
--        a.next_id += 1;
 -        a.head += reads;
--        a.batches.putAssumeCapacity(id, b);
--        a.live.appendAssumeCapacity(.{ id, b.first });
+-        try a.batches.put(a.gpa, id, b);
+-        try a.live.append(a.gpa, .{ id, b.first });
 -        var sent: usize = 0;
 -        while (sent < reads) {
 -            const r = ioSubmit(a.ctx, reads - sent, ptrs[sent..].ptr);
@@ -3934,34 +4229,6 @@
 -                bp.left -= reads - sent; // never submitted
 -                bp.failed = true;
 -                break;
-+
-+        const use_cache_fill = (out_w != null and a.lru != null);
-+        const cache_rows: []u64 = if (use_cache_fill) try a.gpa.alloc(u64, n_miss) else &.{};
-+        errdefer if (use_cache_fill) a.gpa.free(cache_rows);
-+        const cache_w_dst: []?[*]u8 = if (use_cache_fill) try a.gpa.alloc(?[*]u8, n_miss) else &.{};
-+        errdefer if (use_cache_fill) a.gpa.free(cache_w_dst);
-+        const cache_s_dst: []?[*]u8 = if (use_cache_fill) try a.gpa.alloc(?[*]u8, n_miss) else &.{};
-+        errdefer if (use_cache_fill) a.gpa.free(cache_s_dst);
-+        const pair_done: []u8 = if (use_cache_fill) try a.gpa.alloc(u8, n_miss) else &.{};
-+        errdefer if (use_cache_fill) a.gpa.free(pair_done);
-+        if (use_cache_fill) @memset(pair_done, 0);
-+
-+        var b: Batch = .{
-+            .first = a.head,
-+            .n = reads,
-+            .left = reads,
-+            .touch = out_w == null,
-+            .dst = dst,
-+            .skew = skew,
-+            .bytes = bytes,
-+            .cache_fd = fd_w,
-+            .cache_rows = cache_rows,
-+            .cache_w_dst = cache_w_dst,
-+            .cache_s_dst = cache_s_dst,
-+            .cache_row_w = t.row_w,
-+            .cache_row_s = t.row_s,
-+            .pair_done = pair_done,
-+        };
 +
 +        if (a.uring) |*u| {
 +            var sq_tail = @atomicLoad(u32, u.sq_tail, .acquire);
@@ -4054,6 +4321,7 @@
 +                    break;
 +                }
 +                sent += @intCast(r);
++
              }
 -            sent += @intCast(r);
          }
@@ -4063,7 +4331,7 @@
          var k: usize = 0;
          while (k < a.live.items.len) {
              const lid = a.live.items[k][0];
-@@ -220,8 +635,6 @@
+@@ -218,8 +633,6 @@ pub const Aio = struct {
          return id;
      }
  
@@ -4072,7 +4340,7 @@
      pub fn start(a: *Aio, t: engram_io.Table, ids: []const i64, out_w: []u8, out_s: []u8) !u64 {
          if (out_w.len < ids.len * t.row_w or out_s.len < ids.len * t.row_s) return error.BadSize;
          a.mutex.lockUncancelable(a.io);
-@@ -229,15 +642,12 @@
+@@ -227,15 +640,12 @@ pub const Aio = struct {
          return a.submitLocked(t, ids, out_w, out_s);
      }
  
@@ -4088,145 +4356,11 @@
      pub fn wait(a: *Aio, id: u64) !void {
          while (true) {
              a.mutex.lockUncancelable(a.io);
-@@ -257,135 +667,3 @@
-         }
-     }
- };
--
--test "AIO rows equal the pool's, across a ring that wraps" {
--    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
--    const a = std.testing.allocator;
--    const io = std.testing.io;
--    var tmp = std.testing.tmpDir(.{ .iterate = true });
--    defer tmp.cleanup();
--    // a [rows, 100] weight table and its [rows, 3] scales, rows straddling block boundaries
--    const rows = 300;
--    var json_buf: [256]u8 = undefined;
--    const json = try std.fmt.bufPrint(&json_buf, "{{\"layers.1.engram.embed.weight\":{{\"dtype\":\"U8\",\"shape\":[{d},100],\"data_offsets\":[0,{d}]}},\"layers.1.engram.embed.scale\":{{\"dtype\":\"U8\",\"shape\":[{d},3],\"data_offsets\":[{d},{d}]}}}}", .{ rows, rows * 100, rows, rows * 100, rows * 103 });
--    var file: std.ArrayList(u8) = .empty;
--    defer file.deinit(a);
--    var len: [8]u8 = undefined;
--    std.mem.writeInt(u64, &len, json.len, .little);
--    try file.appendSlice(a, &len);
--    try file.appendSlice(a, json);
--    for (0..rows * 103) |i| try file.append(a, @intCast((i * 7 + 3) % 251));
--    try tmp.dir.writeFile(io, .{ .sub_path = "engram.safetensors", .data = file.items });
--    const dir = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
--    defer a.free(dir);
--    var t = try engram_io.Tables.open(a, io, dir);
--    defer t.close();
--    const tab = t.layers.get(1).?;
--    const pool = try engram_io.Pool.init(a, io, 2);
--    defer pool.deinit(a);
--    const aio = Aio.init(a, io, 16) catch |e| switch (e) {
--        error.AioUnavailable => return error.SkipZigTest,
--        else => return e,
--    };
--    defer aio.deinit();
--    var prng = std.Random.DefaultPrng.init(7);
--    for (0..12) |round| {
--        var ids: [6]i64 = undefined;
--        for (&ids) |*x| x.* = prng.random().intRangeLessThan(i64, 0, rows);
--        var want_w: [6 * 100]u8 = undefined;
--        var want_s: [6 * 3]u8 = undefined;
--        try pool.gather(tab, &ids, &want_w, &want_s);
--        var got_w: [6 * 100]u8 = @splat(0);
--        var got_s: [6 * 3]u8 = @splat(0);
--        if (round % 3 == 0) try aio.touch(tab, ids[0..2]);
--        const id = try aio.start(tab, &ids, &got_w, &got_s);
--        try aio.wait(id);
--        try std.testing.expectEqualSlices(u8, &want_w, &got_w);
--        try std.testing.expectEqualSlices(u8, &want_s, &got_s);
--    }
--    var big_w: [9 * 100]u8 = undefined;
--    var big_s: [9 * 3]u8 = undefined;
--    const nine: [9]i64 = @splat(0);
--    try std.testing.expectError(error.TooManyRows, aio.start(tab, &nine, &big_w, &big_s));
--}
--
--test "Engram failure-only: AIO allocation and refused rows commit nothing" {
--    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
--    const a = std.testing.allocator;
--    const io = std.testing.io;
--    var tmp = std.testing.tmpDir(.{ .iterate = true });
--    defer tmp.cleanup();
--    const rows = 40;
--    var json_buf: [256]u8 = undefined;
--    const json = try std.fmt.bufPrint(&json_buf, "{{\"layers.1.engram.embed.weight\":{{\"dtype\":\"U8\",\"shape\":[{d},100],\"data_offsets\":[0,{d}]}},\"layers.1.engram.embed.scale\":{{\"dtype\":\"U8\",\"shape\":[{d},3],\"data_offsets\":[{d},{d}]}}}}", .{ rows, rows * 100, rows, rows * 100, rows * 103 });
--    var file: std.ArrayList(u8) = .empty;
--    defer file.deinit(a);
--    var len: [8]u8 = undefined;
--    std.mem.writeInt(u64, &len, json.len, .little);
--    try file.appendSlice(a, &len);
--    try file.appendSlice(a, json);
--    for (0..rows * 103) |i| try file.append(a, @intCast((i * 7 + 3) % 251));
--    try tmp.dir.writeFile(io, .{ .sub_path = "engram.safetensors", .data = file.items });
--    const dir = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
--    defer a.free(dir);
--    var t = try engram_io.Tables.open(a, io, dir);
--    defer t.close();
--    const tab = t.layers.get(1).?;
--    const pool = try engram_io.Pool.init(a, io, 2);
--    defer pool.deinit(a);
--    var want_w: [3 * 100]u8 = undefined;
--    var want_s: [3 * 3]u8 = undefined;
--    const ids = [_]i64{ 5, 17, rows - 1 };
--    try pool.gather(tab, &ids, &want_w, &want_s);
--
--    {
--        const aio = Aio.init(a, io, 16) catch |err| return if (err == error.AioUnavailable) error.SkipZigTest else err;
--        defer aio.deinit();
--        const bad = [_]i64{ -1, rows };
--        try std.testing.expectError(error.RowOutOfRange, aio.start(tab, &bad, &want_w, &want_s));
--        try std.testing.expectError(error.RowOutOfRange, aio.touch(tab, &bad));
--        try std.testing.expectEqual(@as(u64, 0), aio.head);
--        try std.testing.expectEqual(@as(u64, 1), aio.next_id);
--        try std.testing.expectEqual(@as(usize, 0), aio.batches.count());
--        try std.testing.expectEqual(@as(usize, 0), aio.live.items.len);
--    }
--
--    // fail the k-th allocation of one submission, for every k until the submission goes through
--    inline for (.{ false, true }) |touch| {
--        var k: usize = 0;
--        while (true) : (k += 1) {
--            var failing = std.testing.FailingAllocator.init(a, .{});
--            const aio = Aio.init(failing.allocator(), io, 16) catch |e| switch (e) {
--                error.AioUnavailable => return error.SkipZigTest,
--                else => return e,
--            };
--            failing.fail_index = failing.alloc_index + k;
--            var got_w: [3 * 100]u8 = @splat(0);
--            var got_s: [3 * 3]u8 = @splat(0);
--            const sub = if (touch) aio.touch(tab, &ids) else aio.start(tab, &ids, &got_w, &got_s);
--            if (sub) |id| {
--                if (!touch) {
--                    try aio.wait(id);
--                    try std.testing.expectEqualSlices(u8, &want_w, &got_w);
--                    try std.testing.expectEqualSlices(u8, &want_s, &got_s);
--                }
--                aio.deinit();
--                try std.testing.expect(k >= 5); // every allocation of the submission was tried
--                break;
--            } else |err| {
--                try std.testing.expectEqual(error.OutOfMemory, err);
--                // nothing was recorded or issued: no read to wait for, and the ring starts where it did
--                try std.testing.expect(!aio.inFlight());
--                try std.testing.expectEqual(@as(usize, 0), aio.batches.count());
--                try std.testing.expectEqual(@as(u64, 0), aio.head);
--                // the next submission works
--                failing.fail_index = std.math.maxInt(usize);
--                const id = try aio.start(tab, &ids, &got_w, &got_s);
--                try aio.wait(id);
--                try std.testing.expectEqualSlices(u8, &want_w, &got_w);
--                try std.testing.expectEqualSlices(u8, &want_s, &got_s);
--                aio.deinit();
--            }
--        }
--    }
--}
+diff --git a/zig/src/families/dsv41/exl3_experts.zig b/zig/src/families/dsv41/exl3_experts.zig
+index 2ff04b8c6..f7f7dd48e 100644
 --- a/zig/src/families/dsv41/exl3_experts.zig
 +++ b/zig/src/families/dsv41/exl3_experts.zig
-@@ -375,9 +375,15 @@
+@@ -375,9 +375,15 @@ pub fn decodeLaunches(ex: weights.Experts, sc: DecodeScratch, x: u64, x_stride:
      if (r == 0 or r > exact_rows or r > sc.rows) return error.NotADecodeWindow;
      // routed()'s gate of the fused path: GLM's tiles for gate / up (8 n tiles, 4 warps) and down (one split), 128-column
      // blocks, at most 32 slots; and every trellis 16-byte aligned (weights packs each at a multiple of 16 bytes)
@@ -4243,9 +4377,11 @@
      if (i % 128 != 0 or d % 128 != 0 or slots > 32) return error.UnsupportedShape;
      const p = r * slots;
      const maxu = @min(p, e); // the window's expert places (Scratch.window): ids [maxu], members [maxu, R]
+diff --git a/zig/src/families/dsv41/exl3_prefill.zig b/zig/src/families/dsv41/exl3_prefill.zig
+index d912c9068..5803b05ac 100644
 --- a/zig/src/families/dsv41/exl3_prefill.zig
 +++ b/zig/src/families/dsv41/exl3_prefill.zig
-@@ -96,7 +96,7 @@
+@@ -96,7 +96,7 @@ fn dtypeBytes(t: DType) usize {
  
  /// prefill.Workspace: one rotated input xh (fp16, at least M * K) and one W_q (fp16, at least K * N), each the
  /// largest call's, reused by every call on the stream, and the bf16 Hadamard (hadamard()).
@@ -4254,9 +4390,11 @@
  
  /// prefill.matmul without a bias (no DeepSeek-V4.1 linear has one): out [M, N] (row stride os elements) =
  /// x [M, K] (row stride ldx) @ W, the prompt path's arithmetic.
+diff --git a/zig/src/families/dsv41/lanes.zig b/zig/src/families/dsv41/lanes.zig
+index 9c3ce3eca..a33fa0c0c 100644
 --- a/zig/src/families/dsv41/lanes.zig
 +++ b/zig/src/families/dsv41/lanes.zig
-@@ -29,7 +29,7 @@
+@@ -32,7 +32,7 @@ const pass_rows = 128; // a drafter pass's rows at most (prompt.grouped's decode
  const max_rows = round.max_rows;
  
  /// A window of the pending row and the drafter's block: the widest one the gates checked row for row.
@@ -4265,16 +4403,16 @@
  
  /// The image rows a fill_images frame carries at most.
  pub const image_piece = 32 << 10;
-@@ -38,7 +38,7 @@
+@@ -41,7 +41,7 @@ pub const image_piece = 32 << 10;
  pub var logits_sha = false;
  
  /// The primitives rank 0 sends rank 1 (each frame: kind u8, step u64, its fields little-endian).
--pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, fill_resume = 10 };
-+pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, fill_resume = 10, keep_tree = 11, pass_tree = 12, head_exact = 13 };
+-pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, fill_switch = 10 };
++pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, fill_switch = 10, keep_tree = 11, pass_tree = 12, head_exact = 13 };
  
  /// A frame being written.
  pub const Wire = struct {
-@@ -125,7 +125,7 @@
+@@ -100,7 +100,7 @@ pub const Reader = struct {
  
  /// A window of a round as both ranks build it: its stream's slot and extent, its first position, whether its rows'
  /// taps go into the drafter, its rows' ids.
@@ -4283,7 +4421,7 @@
  
  /// The rows of a round (round.Rows' slices point here).
  pub const Built = struct {
-@@ -134,37 +134,66 @@
+@@ -109,37 +109,66 @@ pub const Built = struct {
      slots: [max_rows]i64 = undefined,
      bases: [max_rows]i64 = undefined,
      ends: [max_rows]i64 = undefined,
@@ -4362,7 +4500,7 @@
      }
  };
  
-@@ -351,14 +380,91 @@
+@@ -316,14 +345,91 @@ pub fn parseMs(a: std.mem.Allocator, text: []const u8) ![]const f64 {
  }
  
  /// A stream's place in the pool and the drafts it holds.
@@ -4456,7 +4594,7 @@
  };
  
  extern "c" fn exp(x: f64) f64;
-@@ -443,10 +549,66 @@
+@@ -400,10 +506,66 @@ pub const Lanes = struct {
      step: u64 = 0,
      wire: Wire = .{},
      streams: std.AutoHashMapUnmanaged(*const lanes.Stream, Lane) = .empty,
@@ -4523,8 +4661,8 @@
 +    stat_c4_draft_ns: u64 = 0,
      built: Built = .{},
      prof: ?Profile = null,
-     fine_snapshot: bool = false, // diagnostic opt-in: one later text snapshot
-@@ -470,6 +632,114 @@
+     fix_k: ?usize = null, // a measurement (tf-dsv41-lanes --fix-k): K drafts a stream, chances 1 to K and 0 past it
+@@ -447,6 +609,114 @@ pub const Lanes = struct {
          const t = m.round_ms;
          for (&ln.wc, 0..) |*c, i| c.* = .{ .width = @intCast(i + 1), .ms = t[@min(i, t.len - 1)] };
          for (&ln.sc, 0..) |*c, i| c.* = .{ .width = @intCast(i + 1), .ms = t[@min(i, t.len - 1)] };
@@ -4639,17 +4777,24 @@
          return ln;
      }
  
-@@ -497,7 +767,9 @@
-             .verify = verifyFn,
-             .keep = keepFn,
-             .draft = draftFn,
-+            .unspeculate = unspeculateFn,
-             .probabilities = probabilitiesFn,
-+            .alternatives = alternativesFn,
-             .release = releaseFn,
-         } };
+@@ -484,7 +754,9 @@ pub const Lanes = struct {
+         .verify = verifyFn,
+         .keep = keepFn,
+         .draft = draftFn,
++        .unspeculate = unspeculateFn,
+         .probabilities = probabilitiesFn,
++        .alternatives = alternativesFn,
+         .first_masked = firstMaskedFn,
+         .held = heldFn,
+         .release = releaseFn,
+@@ -562,23 +834,51 @@ pub const Lanes = struct {
+             }
+             off += n;
+         }
++
      }
-@@ -506,17 +778,44 @@
+ 
+     /// The facts the round loop reads: windows of the pending row and up to the drafter's block, several streams'
      /// windows in one forward of at most 16 rows (four streams), the drafter's chances, the served lane's round ms.
      pub fn facts(self: *const Lanes) lanes.Model {
          const drafting = self.m.drafting();
@@ -4688,27 +4833,25 @@
              .speculate_early = false,
 -            .drafts = if (self.m.dr) |dr| @intCast(dr.n) else 1,
 -            .window_costs = self.wc[0..],
--            .mtp_step_ms = draft.draft_ms,
--            .solo_head_overhead_ms = if (drafting) draft.draft_ms else null, // BLACKFOLD: DeepSeek solo only
--            .copy_proposals = !drafting, // BLACKFOLD: no suffix copies beside the draft head, like Python multi.py
 +            .drafts = if (self.m.dr) |dr| @intCast(if (self.chain10_en) draft.max_block else if (self.pld_max8) @as(usize, 8) else if (dr.two_hop_en) @min(draft.max_block, dr.n + 1) else dr.n) else 1,
 +            .window_costs = self.wc[0..window_rows],
-+            .mtp_step_ms = 0.0, // BEAST: DSpark drafts entire block in 1 parallel pass
-+            .solo_head_overhead_ms = if (drafting) self.dink_draft_ms else null, // BEAST Phase 17: real draft_ms
-+            .copy_proposals = true, // BEAST: hybrid suffix-lookup copies + DSpark drafter
+             .mtp_step_ms = draft.draft_ms,
+-            .solo_head_overhead_ms = if (drafting and self.solo_overhead) draft.draft_ms else null, // opt-in: the Python engine's fixed draft allowance
+-            .copy_proposals = !(drafting and self.no_copies), // opt-in: the draft head proposes; the Python engine makes no copies either
++            .solo_head_overhead_ms = if (drafting and self.solo_overhead) self.dink_draft_ms else null,
++            .copy_proposals = !(drafting and self.no_copies),
              .streams_exact = true,
              .hidden_rows = true,
              .batch_rows = @intCast(self.m.eng.round_rows),
-@@ -715,7 +1014,7 @@
+@@ -740,6 +1040,7 @@ pub const Lanes = struct {
+                 // the Python lane's _place resumes "here" only in a free extent)
                  moved = sn.base + size > m.pool_cap or clashes(taken[0..nt], sn.base, sn.base + size) or self.keptOver(sn.base + sn.at, sn.base + size, sn);
-             } else s.reuse_failed = true;
+             }
++
          }
--        if (s.cut_in_limit > 0 and (kept == null or len -| kept.?.at > s.cut_in_limit)) return error.FillBusy;
-+        if (s.cut_in_limit > 0 and !(self.ttft_preempt and len <= 256) and (kept == null or len -| kept.?.at > s.cut_in_limit)) return error.FillBusy;
-         // A cached cut-in cannot fall back to a cold pass. Refuse before placement can stale its
-         // source (or other states) when no extent fits while preserving the source's required rows.
-         // A live-held source keeps placeKept's existing ContextFull retry and patience behavior.
-@@ -749,6 +1048,7 @@
+         const base = if (kept != null and !moved) kept.?.base else try self.placeKept(taken[0..nt], size, kept);
+         if (kept) |sn| {
+@@ -759,6 +1060,7 @@ pub const Lanes = struct {
              _ = self.streams.remove(s);
              self.used[slot] = false;
          }
@@ -4716,13 +4859,15 @@
          const seq = &self.seqs[slot];
          try seq.resize(gpa, len);
          for (seq.items, ids) |*q, id| q.* = @intCast(id);
-@@ -862,21 +1162,53 @@
+@@ -881,25 +1183,60 @@ pub const Lanes = struct {
          const m = self.m;
          const gpa = self.gpa;
          if (windows.len > max_streams) return error.WindowTooWide;
 +        self.last_verify_streams = windows.len;
          var ids: [max_streams][max_rows]i32 = undefined;
          var wins: [max_streams]Win = undefined;
+         const words = maskWords(m.vocab);
+         var masked = false;
 +        const max_w = @max(window_rows, self.tree_max_rows);
          for (windows, 0..) |w, k| {
 -            if (w.parents != null) return error.TreesNotBuilt;
@@ -4746,6 +4891,8 @@
 +                for (w.positions, 0..) |p, r| if (p != start + 1 + r) return error.PositionMismatch;
 +            }
              if (w.held > l.nheld) return error.HeldMismatch;
+             if (!masksFit(w, words)) return error.BadMasks;
+             masked = masked or w.masks.len > 0;
              ids[k][0] = @intCast(w.pending);
              for (l.held[0..w.held], 0..) |t, j| ids[k][1 + j] = @intCast(t);
              for (w.tokens, 0..) |t, j| ids[k][1 + w.held + j] = @intCast(t);
@@ -4762,19 +4909,22 @@
 +                pcssp_cn = @min(windows[0].held, 16);
 +                for (0..pcssp_cn) |ci| m.rd.pcssp_confs_host[ci] = l0.confs[ci];
 +            }
-         }
-+        var greedy = true;
++        }
++        var greedy = !masked;
++        var need_full_logits = masked;
 +        for (windows) |w| {
 +            if (w.stream.sampling) |sm| if (sm.temperature > 0) {
 +                greedy = false;
++                if (sm.top_k == 0 or sm.top_k > 56) need_full_logits = true;
 +            };
-+        }
+         }
 +        m.rd.round_greedy = greedy;
++        m.rd.round_full_logits = need_full_logits;
 +        m.rd.pcssp_confs_n = pcssp_cn;
          const t0 = m.now();
          if (try self.begin(.verify)) {
              try self.wire.int(gpa, u32, @intCast(windows.len));
-@@ -887,22 +1219,60 @@
+@@ -910,22 +1247,62 @@ pub const Lanes = struct {
                  try self.wire.int(gpa, u64, w.start);
                  try self.wire.int(gpa, u8, @intFromBool(w.absorb));
                  try self.wire.ids(gpa, w.ids);
@@ -4787,15 +4937,16 @@
              }
 +            try self.wire.int(gpa, u8, @intCast(pcssp_cn));
 +            for (0..pcssp_cn) |ci| try self.wire.int(gpa, u32, @bitCast(m.rd.pcssp_confs_host[ci]));
-+            try self.wire.int(gpa, u8, @intFromBool(greedy));
++            const g_flags: u8 = @as(u8, @intFromBool(greedy)) | (@as(u8, @intFromBool(need_full_logits)) << 1);
++            try self.wire.int(gpa, u8, g_flags);
              try self.flush();
          }
          const t1 = m.now();
          const rows = try self.built.build(gpa, &self.seqs, wins[0..windows.len]);
          try m.verify(rows, self.built.absorb[0..windows.len]);
          const t2 = m.now();
--        // every row greedy: the device's argmax (R tokens back); else the logits for the host's draws
--        var greedy = true;
+-        // every row greedy and none masked: the device's argmax (R tokens back); else the logits for the host's draws
+-        var greedy = !masked;
 -        for (windows) |w| {
 -            if (w.stream.sampling) |sm| if (sm.temperature > 0) {
 -                greedy = false;
@@ -4837,20 +4988,25 @@
 +                    (1.0 - @as(f64, @floatFromInt(m.rd.pcssp_stat_r2)) / @as(f64, @floatFromInt(@max(m.rd.pcssp_stat_r1, 1)))) * 100.0,
 +                });
 +            }
++
          }
 -        const tokens: []const u32 = if (greedy) try m.roundArgmax(rows.ids.len) else &.{};
 -        const logits: []const f32 = if (greedy) &.{} else try m.roundLogits(rows.ids.len);
          const t3 = m.now();
          defer if (self.prof) |*p| {
              p.send += t1 - t0;
-@@ -915,10 +1285,194 @@
+@@ -938,13 +1315,198 @@ pub const Lanes = struct {
              p.rows += rows.ids.len;
          };
          const V = m.vocab;
 +        const R = R_stride;
          for (windows, out, 0..) |w, *o, k| {
              const row0 = self.built.wins[k].row;
--            for (0..w.rows()) |r| o.sampled[r] = if (greedy) tokens[row0 + r] else try draw(logits[(row0 + r) * V ..][0..V], w.positions[r], w.stream.sampling);
+-            for (0..w.rows()) |r| o.sampled[r] = if (greedy) tokens[row0 + r] else if (w.masks.len > 0)
+-                try self.drawAllowed(logits[(row0 + r) * V ..][0..V], w.positions[r], w.stream.sampling, w.masks[r * words ..][0..words])
+-            else
+-                try draw(logits[(row0 + r) * V ..][0..V], w.positions[r], w.stream.sampling);
++
              const l = self.streams.getPtr(w.stream).?;
 +            var tight_rows: [16]u32 = undefined;
 +            var n_tight: usize = 0;
@@ -4903,7 +5059,10 @@
 +                        o.sampled[r] = sampling.argmaxTopPairs(top_pairs, m.world, R, row0 + r);
 +                    }
 +                } else {
-+                    o.sampled[r] = if (greedy) tokens[row0 + r] else try draw(logits[(row0 + r) * V ..][0..V], w.positions[r], w.stream.sampling);
++                    o.sampled[r] = if (greedy) tokens[row0 + r] else if (w.masks.len > 0)
++                        try self.drawAllowed(logits[(row0 + r) * V ..][0..V], w.positions[r], w.stream.sampling, w.masks[r * words ..][0..words])
++                    else
++                        try draw(logits[(row0 + r) * V ..][0..V], w.positions[r], w.stream.sampling);
 +                }
 +            }
 +            if (check_margin) {
@@ -5039,7 +5198,7 @@
              @memcpy(o.drafts[0..w.held], l.held[0..w.held]);
              @memcpy(o.drafts[w.held..][0..w.tokens.len], w.tokens);
              l.nheld = 0;
-@@ -927,11 +1481,247 @@
+@@ -953,25 +1515,268 @@ pub const Lanes = struct {
  
      /// The caches are positional: the next window starts at the stream's new length and writes over the rows past it.
      fn keepFn(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) anyerror!void {
@@ -5094,7 +5253,7 @@
 +                    @as(f64, @floatFromInt(self.tree_keep_ns)) / 1e6 / rf,
 +                });
 +            }
-         }
++        }
 +        if (windows.len == 1 and paths.len == 1) {
 +            const kept: u64 = paths[0].len;
 +            self.stat_kept += kept;
@@ -5142,9 +5301,9 @@
 +                    @as(f64, @floatFromInt(self.stat_c4_fwd_ns)) / (cf * 1e6),
 +                });
 +            }
-+        }
-+    }
-+
+         }
+     }
+ 
 +    fn unspeculateFn(_: *anyopaque, _: *lanes.Stream) anyerror!void {}
 +
 +    fn alternativesFn(ptr: *anyopaque, s: *lanes.Stream, out: []be.Alternative) anyerror!usize {
@@ -5287,10 +5446,11 @@
 +        l.nheld = n_nodes;
 +        l.actual_drafted = n_nodes;
 +        l.was_pld = false;
-     }
- 
++    }
++
      /// One drafter pass for every stream asked: its pending token at its new length, `depth` drafts held.
-@@ -940,12 +1730,19 @@
+     fn draftFn(ptr: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
+         const self = of(ptr);
          const m = self.m;
          const gpa = self.gpa;
          if (m.dr == null) return error.NoDraftHead;
@@ -5310,7 +5470,7 @@
          var n: usize = 0;
          var steps: usize = 0;
          for (requests) |r| {
-@@ -959,42 +1756,165 @@
+@@ -985,42 +1790,165 @@ pub const Lanes = struct {
              tokens[n] = token;
              q0[n] = @intCast(r.position - 1);
              slots[n] = @intCast(l.slot);
@@ -5482,11 +5642,17 @@
              }
          }
      }
-@@ -1010,7 +1930,31 @@
+@@ -1036,13 +1964,31 @@ pub const Lanes = struct {
              for (out, 0..) |*o, j| o.* = if (j < k) 1.0 else 0.0;
              return true;
          }
 -        survivals(l.confs[0..out.len], out);
+-        const live = @max(1, self.streams.count());
+-        if (self.served_k == .all or (self.served_k == .solo and live == 1)) {
+-            const drafts: usize = if (self.m.dr) |dr| dr.n else 1;
+-            const kmax = @min(out.len, draft.depth(live, drafts, self.m.eng.round_rows));
+-            const k = draft.chooseK(l.confs[0..out.len], kmax, live, drafts, self.m.eng.round_rows);
+-            for (out[k..]) |*o| o.* = 0.0;
 +        if (self.dink_en and self.last_n_streams == 1 and !l.was_pld) {
 +            // BEAST Phase 10.3: Zero-floor monotonic logistic survival p(s, conf) = sigmoid(a_s*conf + b_s)
 +            var surv: f64 = 1.0;
@@ -5511,21 +5677,21 @@
 +                o.* = 0.0;
 +                cut_ev = true;
 +            }
-+        }
++
+         }
          return true;
      }
- 
-@@ -1231,6 +2175,9 @@
+@@ -1247,6 +2193,9 @@ pub fn follow(gpa: std.mem.Allocator, m: *Model) !void {
              8 => .fill_images,
              9 => .done,
-             10 => .fill_resume,
+             10 => .fill_switch,
 +            11 => .keep_tree,
 +            12 => .pass_tree,
 +            13 => .head_exact,
              else => return error.BadFrame,
          };
          if (try r.int(u64) != step) return error.OutOfStep;
-@@ -1270,6 +2217,8 @@
+@@ -1286,6 +2235,8 @@ pub fn follow(gpa: std.mem.Allocator, m: *Model) !void {
                  const nw = try r.int(u32);
                  if (nw == 0 or nw > max_streams) return error.BadFrame;
                  var wins: [max_streams]Win = undefined;
@@ -5534,7 +5700,7 @@
                  for (0..nw) |k| {
                      const s: usize = try r.int(u32);
                      const base: usize = @intCast(try r.int(u64));
-@@ -1277,8 +2226,18 @@
+@@ -1293,8 +2244,20 @@ pub fn follow(gpa: std.mem.Allocator, m: *Model) !void {
                      const start: usize = @intCast(try r.int(u64));
                      const absorb = try r.int(u8) != 0;
                      try r.ids(gpa, &win_ids[k]);
@@ -5550,11 +5716,13 @@
 +                const pcssp_cn: usize = @min(try r.int(u8), 16);
 +                for (0..pcssp_cn) |ci| m.rd.pcssp_confs_host[ci] = @bitCast(try r.int(u32));
 +                m.rd.pcssp_confs_n = pcssp_cn;
-+                m.rd.round_greedy = (try r.int(u8)) != 0;
++                const g_flags = try r.int(u8);
++                m.rd.round_greedy = (g_flags & 1) != 0;
++                m.rd.round_full_logits = (g_flags & 2) != 0;
                  const rows = try built.build(gpa, &seqs, wins[0..nw]);
-                 m.verify(rows, built.absorb[0..nw]) catch |err| try roundRefused(err);
+                 m.verify(rows, built.absorb[0..nw]) catch |err| try refused(m, err);
                  if (m.prof) {
-@@ -1287,6 +2246,47 @@
+@@ -1303,6 +2266,47 @@ pub fn follow(gpa: std.mem.Allocator, m: *Model) !void {
                      follow_prof.forward += m.t_forward;
                  }
              },
@@ -5573,7 +5741,7 @@
 +                const seq = &seqs[s];
 +                try seq.resize(gpa, start + plen);
 +                @memcpy(seq.items[start..], win_ids[0].items);
-+                m.compactTreePath(s, base, end, start, absorb, path_buf[0..plen]) catch |err| try roundRefused(err);
++                m.compactTreePath(s, base, end, start, absorb, path_buf[0..plen]) catch |err| try refused(m, err);
 +            },
 +            .pass_tree => {
 +                const n = try r.int(u32);
@@ -5590,19 +5758,19 @@
 +                    wp[i] = try r.int(i64);
 +                    slots[i] = try r.int(i64);
 +                }
-+                m.passAt(tokens[0..n], qp[0..n], wp[0..n], slots[0..n], steps, want_top4) catch |err| refused(err);
++                m.passAt(tokens[0..n], qp[0..n], wp[0..n], slots[0..n], steps, want_top4) catch |err| try refused(m, err);
 +            },
 +            .head_exact => {
 +                const nt: usize = try r.int(u32);
 +                if (nt == 0 or nt > 16) return error.BadFrame;
 +                var trows: [16]u32 = undefined;
 +                for (0..nt) |ti| trows[ti] = try r.int(u32);
-+                m.verifyHeadExact(trows[0..nt]) catch |err| try roundRefused(err);
++                m.verifyHeadExact(trows[0..nt]) catch |err| try refused(m, err);
 +            },
              .pass => {
                  const n = try r.int(u32);
                  const steps = try r.int(u32);
-@@ -1299,6 +2299,11 @@
+@@ -1315,6 +2319,11 @@ pub fn follow(gpa: std.mem.Allocator, m: *Model) !void {
                      q0[i] = try r.int(i64);
                      slots[i] = try r.int(i64);
                  }
@@ -5611,9 +5779,11 @@
 +                    dr_p.two_hop_allow_solo = (p_flags & 1) != 0;
 +                    dr_p.write_spec_kv = (p_flags & 2) != 0;
 +                }
-                 m.pass(tokens[0..n], q0[0..n], slots[0..n], steps) catch |err| refused(err);
+                 m.pass(tokens[0..n], q0[0..n], slots[0..n], steps) catch |err| try refused(m, err);
              },
              .fill_images => {
+diff --git a/zig/src/families/dsv41/markov_tokens.zig b/zig/src/families/dsv41/markov_tokens.zig
+index 9bd65c4f5..118768b66 100644
 --- a/zig/src/families/dsv41/markov_tokens.zig
 +++ b/zig/src/families/dsv41/markov_tokens.zig
 @@ -3,21 +3,69 @@
@@ -5703,9 +5873,11 @@
 +       869,    870,    871,    872,    873,    874,    876,    878,    879,    880,    882,    883,    884,    885,    886,    887,
 +       888,    889,    890,    891,    892,    893,    894,    895,    896,    897,    898,    899,    900,    901,    902,    903,
  };
+diff --git a/zig/src/families/dsv41/model.zig b/zig/src/families/dsv41/model.zig
+index d2007ca82..bfd95b48a 100644
 --- a/zig/src/families/dsv41/model.zig
 +++ b/zig/src/families/dsv41/model.zig
-@@ -18,6 +18,9 @@
+@@ -17,6 +17,9 @@ const draft = @import("draft.zig");
  const engram = @import("engram.zig");
  const engram_io = @import("engram_io.zig");
  const engram_aio = @import("engram_aio.zig");
@@ -5715,16 +5887,7 @@
  const exl3_prefill = @import("exl3_prefill.zig");
  const exl3_linear = @import("exl3_linear.zig");
  const exl3_experts = @import("exl3_experts.zig");
-@@ -30,7 +33,7 @@
- const rdma = @import("rdma.zig");
- 
- /// Isolated first-fit profile: bound both ranks' prefill scratch without changing model weights or KV capacity.
--pub const chunk_rows = 256;
-+pub const chunk_rows = 2048;
- /// The pool's streams (--parallel 4).
- pub const max_streams = draft.max_streams;
- /// The pool's streams when unset (--parallel 4).
-@@ -121,6 +124,7 @@
+@@ -136,6 +139,7 @@ pub const Model = struct {
      logits: []f32, // round.max_rows rows of logits on the host
      amax: u64, // u32 [round.max_rows]: a round's greedy tokens on the device (roundArgmax)
      amax_host: [round.max_rows]u32 = undefined,
@@ -5732,7 +5895,7 @@
      // the stream a fill is running: its slot and its view of the caches (its extent from base)
      fill_slot: usize = 0,
      // the prompt a fill's chunks come from (the caller's, set for the fill) and the thread reading the next chunk's
-@@ -276,7 +280,8 @@
+@@ -312,7 +316,8 @@ pub const Model = struct {
          const rope_c: prompt.Rope = .{ .cos = m.rope_buf.ptr + 2 * tbl, .sin = m.rope_buf.ptr + 3 * tbl };
  
          m.arena = try prompt.Arena.init(d, o.arena_bytes);
@@ -5741,25 +5904,25 @@
 +        m.arena.deinit();
          // world 4 (layer_main's setup): the 2D exchanges' buffers, and with rdma_devices their rings (whose infos go
          // round over NCCL world 4)
-         errdefer if (m.rdma_rings) |*x| x.close(gpa);
-@@ -296,6 +301,8 @@
-         }
+         errdefer if (m.neighbor_gather) |*ng| ng.close(gpa);
+@@ -339,6 +344,8 @@ pub const Model = struct {
          m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream }, .blas = undefined, .comm = &m.comm, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (m.two) |*t| t else null };
          m.eng.round_rows = o.round_rows;
+         if (m.par) |*x| m.eng.par = x;
 +        m.eng.bf16_batch = if (std.c.getenv("TF_RDMA_BF16_BATCH")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else false;
 +        if (m.eng.bf16_batch and m.rank == 0) std.debug.print("BEAST_8_BF16_BATCH enabled (solo=FP32, batch/prefill=BF16)\n", .{});
-         m.ch = try prompt.Chunk.init(&m.eng, &m.arena, chunk_rows, m.context_cap);
+         m.ch = try prompt.Chunk.init(&m.eng, &m.arena, chunk_rows, m.ctx_cap); // a stream's keys at most
          m.caches = try prompt.Caches.init(&m.eng, &m.arena, o.pool, m.streams);
          m.blas = try cublas.Blas.open(m.stream, m.ch.blas_ws);
-@@ -378,6 +385,7 @@
+@@ -401,6 +408,7 @@ pub const Model = struct {
          m.ids64 = try a.alloc(i64, chunk_rows);
          m.vocab = sp.world * (if (m.two) |t| t.hw[0] + t.hw[1] else m.w.head.n); // 2D: both pairs' vocabulary parts
          m.logits = try a.alloc(f32, round.max_rows * m.vocab);
 +        m.top_host = try cuda.HostBuffer.alloc(d, sp.world * round.max_rows * 128 * 4);
-         // Required on both ranks: the peer may be waiting in NCCL when a read fails here.
-         m.pair_watch = link.Watch.init(&m.fan.links, m, peerLost);
-         if (m.pair_watch.?.n == 0) return error.NoPairWatch;
-@@ -394,6 +402,12 @@
+         return m;
+     }
+ 
+@@ -408,6 +416,12 @@ pub const Model = struct {
          m.joinAhead();
          m.stream.synchronize() catch {};
          if (m.img_buf) |*b| b.free();
@@ -5772,39 +5935,40 @@
          m.spans.deinit(m.gpa);
          if (m.graphs) |*g| g.deinit();
          if (m.pgraphs) |*g| g.deinit();
-@@ -442,7 +456,12 @@
+@@ -464,7 +478,12 @@ pub const Model = struct {
      /// connected, and started once both are (an all-gather as the barrier).
      pub fn openRing(gpa: std.mem.Allocator, d: *const cuda.Driver, k: rdma.Kernels, devices: []const []const u8, rank: u32, comm: *const comm_mod.Comm, stream: cuda.Stream) !*rdma.Ring {
          if (comm.world != 2) return error.NotTwoRanks;
--        const r = try rdma.Ring.create(gpa, d, k, devices, rank, 2, .{ .max_bytes = ring_bytes, .gid_index = try rdma.servedGidIndex() });
-+        // BEAST Phase 10.0 (9B cherry-pick): Direct Dual-Rail IBV BF16 RDMA up to 2048-row prefill chunks (+36 MiB total)
+-        const r = try rdma.Ring.create(gpa, d, k, devices, rank, 2, .{ .max_bytes = ring_bytes, .gid_index = 5 });
 +        const direct_pf = if (std.c.getenv("TF_RDMA_BF16_PREFILL_DIRECT")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
 +        const r_slots: u32 = if (direct_pf) 4 else 16;
 +        const r_max: usize = if (direct_pf) 20_971_520 else ring_bytes;
-+        const r = try rdma.Ring.create(gpa, d, k, devices, rank, 2, .{ .slots = r_slots, .max_bytes = r_max, .gid_index = try rdma.servedGidIndex() });
++        const gid_idx: u8 = if (std.c.getenv("TF_RDMA_GID_INDEX")) |v| (std.fmt.parseInt(u8, std.mem.span(v), 10) catch 5) else 5;
++        const r = try rdma.Ring.create(gpa, d, k, devices, rank, 2, .{ .slots = r_slots, .max_bytes = r_max, .gid_index = gid_idx });
 +        if (direct_pf and rank == 0) std.debug.print("BEAST_10_RDMA_DIRECT_PREFILL enabled (slots={d} max_bytes={d})\n", .{ r_slots, r_max });
          errdefer r.destroy(gpa);
          const per = @sizeOf(rdma.Info);
          const mine = [2]rdma.Info{ r.info(0), r.info(1) };
-@@ -663,6 +682,8 @@
+@@ -652,6 +671,8 @@ pub const Model = struct {
      /// the decoder's first layer). A chunk that reaches the head leaves the logits of its last row in ch.head_g and,
      /// drafting, its DSpark taps absorbed into the slot's drafter rings. True when it reached the head.
-     pub fn fillChunk(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize, next_n: usize) !bool {
+     pub fn fillChunk(m: *Model, seq: []const i32, start: usize, n: usize, replay: usize) !bool {
 +        if (m.eng.ring) |rg| rg.setActive(true);
 +        defer if (m.eng.ring) |rg| rg.setActive(false);
-         if (n == 0 or n > chunk_rows or seq.len != start + n or next_n > chunk_rows) return error.BadChunk;
-         if (next_n != 0 and (seq.len > m.fill_seq.len or next_n > m.fill_seq.len - seq.len)) return error.BadChunk;
+         if (n == 0 or n > chunk_rows or seq.len != start + n) return error.BadChunk;
          const e = &m.eng;
-@@ -784,6 +805,8 @@
+         const c = e.c;
+@@ -772,6 +793,9 @@ pub const Model = struct {
      /// eager absorb: rows past the ones the round keeps sit where the drafter never reads, and the next window
      /// overwrites them). absorb[i]: window i's stream drafts.
      pub fn verify(m: *Model, rows: round.Rows, absorb: []const bool) !void {
 +        if (m.eng.ring) |rg| rg.setActive(true);
 +        defer if (m.eng.ring) |rg| rg.setActive(false);
-         m.joinAhead(); // a prompt chunk's Engram read-ahead shares the host buffers a round's Engram reads use
++        m.joinAhead(); // a prompt chunk's Engram read-ahead shares the host buffers a round's Engram reads use
          const e = &m.eng;
-         if (m.prof) try m.stream.synchronize(); // (the GPU idle, so the issue time shows whether the host keeps it fed)
-@@ -808,19 +831,23 @@
+         if (m.prof) try m.synchronize(); // (the GPU idle, so the issue time shows whether the host keeps it fed)
+         const t0 = m.now();
+@@ -795,13 +819,15 @@ pub const Model = struct {
              }
          }
          const t1 = m.now();
@@ -5822,22 +5986,12 @@
                  n += 1;
              }
              if (n > 0) try dr.absorbMany(e, &m.ch, &m.dpool.?, items[0..n]);
-         }
--        try m.stream.synchronize();
--        if (m.prof) m.t_absorb = m.now() - t1;
-+        if (m.prof) {
-+            try m.stream.synchronize();
-+            m.t_absorb = m.now() - t1;
-+        }
-     }
- 
-     /// The rounds' GPU clocks (a profile): the forward's start and each stretch's ends, for its gaps.
-@@ -852,6 +879,43 @@
+@@ -841,6 +867,43 @@ pub const Model = struct {
  
      /// The round's logits, R rows of the vocabulary, on the host (after verify).
      /// The round's greedy tokens, R rows (the device's argmax of the round's logits, as sampling.argmax), on the host.
 +    pub fn useLocalTopk(m: *const Model) bool {
-+        const full = if (std.c.getenv("TF_DS_FULL_LOGITS")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
++        const full = m.rd.round_full_logits or (if (std.c.getenv("TF_DS_FULL_LOGITS")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false);
 +        return m.two == null and !full and m.top_host != null;
 +    }
 +
@@ -5876,7 +6030,7 @@
      pub fn roundArgmax(m: *Model, R: usize) ![]const u32 {
          const d = m.ctx.d;
          try m.ops.argmaxRows(m.stream, m.rd.logits, m.vocab, m.vocab, R, m.amax);
-@@ -878,10 +942,146 @@
+@@ -867,10 +930,146 @@ pub const Model = struct {
      /// The drafter's batched pass for N streams: each one's pending token at position q0 in its slot (its rings hold
      /// its positions below q0), `steps` drafts each (the drafter's drafts and confidences on the host).
      pub fn pass(m: *Model, tokens: []const i64, q0: []const i64, slots: []const i64, steps: usize) !void {
@@ -6023,20 +6177,24 @@
 +        }
 +    }
  };
+diff --git a/zig/src/families/dsv41/native.zig b/zig/src/families/dsv41/native.zig
+index 4b15639dc..42e042e9a 100644
 --- a/zig/src/families/dsv41/native.zig
 +++ b/zig/src/families/dsv41/native.zig
-@@ -42,7 +42,7 @@
+@@ -59,7 +59,7 @@ pub const formats: []const []const u8 = &.{"exl3-mul1"};
  pub const default_context: i64 = 262144;
  pub const max_segments: u32 = 1;
  /// The served build's prompt chunk (TF_DS_PREFILL_CHUNK).
--pub const prompt_rows: u32 = 2048;
+-pub const prompt_rows: u32 = 4096;
 +pub const prompt_rows: u32 = model.chunk_rows;
  /// The served lane's reasoning effort numbers (text.zig): the server passes each name and the template hears its number.
  pub const efforts = @import("text.zig").efforts;
  
+diff --git a/zig/src/families/dsv41/ops.zig b/zig/src/families/dsv41/ops.zig
+index 95ddf9069..47171b3c6 100644
 --- a/zig/src/families/dsv41/ops.zig
 +++ b/zig/src/families/dsv41/ops.zig
-@@ -36,6 +36,38 @@
+@@ -40,6 +40,39 @@ pub const Ops = struct {
      gather: cuda.Function,
      copy16: cuda.Function,
      argmax_rows: cuda.Function,
@@ -6063,6 +6221,7 @@
 +    p13_probe_uv: cuda.Function,
 +    p13_probe_tree: cuda.Function,
 +    p13_igdrem_bitplane: cuda.Function,
++    p13_igdrem_bitplane_fast6: cuda.Function,
 +    p13_bf16_to_fp8: cuda.Function,
 +    p13_fp8_post_scale: cuda.Function,
 +    p13_swiglu_f32_bf16: cuda.Function,
@@ -6073,9 +6232,9 @@
 +    p16_tap_stage1: cuda.Function,
 +    p16_tap_stage2: cuda.Function,
      gpu_clock: cuda.Function,
- 
-     /// The three images (cuda.kernels.torch_pointwise, torch_movement and dsv41_ops, or the fatbins' bytes).
-@@ -67,6 +99,38 @@
+     rest_group: cuda.Function,
+     remap_picks: cuda.Function,
+@@ -75,6 +108,39 @@ pub const Ops = struct {
              .gather = try mv.function("tf_gather_rows_kernel"),
              .copy16 = try fm.function("tf_ds_copy_rows16_kernel"),
              .argmax_rows = try fm.function("tf_ds_argmax_rows_kernel"),
@@ -6102,6 +6261,7 @@
 +            .p13_probe_uv = try fm.function("dsv41_p13_probe_uv_tree_kernel"),
 +            .p13_probe_tree = try fm.function("dsv41_p13_probe_tree_decide_kernel"),
 +            .p13_igdrem_bitplane = try fm.function("dsv41_p13_igdrem_bitplane_kernel"),
++            .p13_igdrem_bitplane_fast6 = try fm.function("dsv41_p13_igdrem_bitplane_fast6_kernel"),
 +            .p13_bf16_to_fp8 = try fm.function("dsv41_p13_bf16_to_fp8_rows_kernel"),
 +            .p13_fp8_post_scale = try fm.function("dsv41_p13_fp8_post_scale_kernel"),
 +            .p13_swiglu_f32_bf16 = try fm.function("dsv41_p13_swiglu_f32_to_bf16_kernel"),
@@ -6112,9 +6272,9 @@
 +            .p16_tap_stage1 = try fm.function("dsv41_p16_tap_stage1_kernel"),
 +            .p16_tap_stage2 = try fm.function("dsv41_p16_tap_stage2_kernel"),
              .gpu_clock = try fm.function("tf_ds_clock_kernel"),
-         };
-     }
-@@ -282,6 +346,16 @@
+             .rest_group = try fm.function("tf_ds_rest_group_kernel"),
+             .remap_picks = try fm.function("tf_ds_remap_picks_kernel"),
+@@ -294,6 +360,16 @@ pub const Ops = struct {
  
      /// Each row's greedy token (sampling.argmax's: the first largest, a NaN never larger, 0 when the first value is
      /// NaN): out [rows] u32 of logits [rows, n] fp32 (row stride ld floats).
@@ -6131,7 +6291,7 @@
      pub fn argmaxRows(o: *const Ops, s: cuda.Stream, logits: u64, ld: usize, n: usize, rows: usize, out: u64) !void {
          if (rows == 0 or n == 0) return;
          var a: cuda.Args = .{};
-@@ -293,6 +367,302 @@
+@@ -352,6 +428,303 @@ pub const Ops = struct {
      }
  
      /// The GPU clock (ns) into buf[i] when the stream reaches it (a profile).
@@ -6336,7 +6496,8 @@
 +        a.add(tau_full);
 +        a.add(@as(c_int, coal_mode)); a.add(coal_tau_r0); a.add(coal_tau_spec);
 +        a.add(@as(c_int, coal_anchor_min)); a.add(@as(c_int, coal_spec_min)); a.add(d_coal_stats);
-+        try cuda.launch.launch(o.p13_igdrem_bitplane, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
++        const use_fast6 = (top_k == 6 and slots >= 6 and r >= 1 and r <= 32 and coal_mode > 0);
++        try cuda.launch.launch(if (use_fast6) o.p13_igdrem_bitplane_fast6 else o.p13_igdrem_bitplane, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
 +    }
 +
 +    pub fn p16ScatterShortlist(
@@ -6434,17 +6595,19 @@
      pub fn gpuClock(o: *const Ops, s: cuda.Stream, buf: u64, tag: u32, reset: bool, cap: u32) !void {
          var a: cuda.Args = .{};
          a.add(buf);
+diff --git a/zig/src/families/dsv41/prompt.zig b/zig/src/families/dsv41/prompt.zig
+index a5e3b748e..98ba6f71a 100644
 --- a/zig/src/families/dsv41/prompt.zig
 +++ b/zig/src/families/dsv41/prompt.zig
-@@ -125,6 +125,7 @@
-     round_rows: usize = 16, // a concurrent round's rows at most (TF_DS_ROUND_ROWS; round.max_rows at most)
+@@ -171,6 +171,7 @@ pub const Engine = struct {
      two: ?*const prompt2d.Two = null, // a node of the four-node 2D split (prompt2d.zig); `world` stays TP2's
      ring: ?*rdma.Ring = null, // TP2: the decode-size all-gathers over the RDMA ring (the served lane's), else NCCL
+     par: ?*const exl3_experts2d.ParKernels = null, // the parity split's gate / up in one launch (null: the served two)
 +    bf16_batch: bool = false, // BEAST Phase 8.2: TF_RDMA_BF16_BATCH=1 (solo stays FP32; batch/prefill uses BF16)
  
      /// A decode-size all-gather of `count` fp32 a rank into `dst`, rank after rank: the RDMA ring when the engine has
      /// one and the slice fits a slot (whole float4s), else NCCL. The same bytes either way.
-@@ -133,6 +134,27 @@
+@@ -179,6 +180,27 @@ pub const Engine = struct {
          return e.comm.allGather(src, dst, count, .f32, e.s);
      }
  
@@ -6472,7 +6635,7 @@
      pub fn heads(e: *const Engine) usize {
          if (e.two) |t| return t.heads;
          return e.c.heads / e.world;
-@@ -249,6 +271,9 @@
+@@ -299,6 +321,9 @@ pub const Chunk = struct {
      kv: u64 = 0, // bf16 [cap, hc * D + D]: the ranks' sum
      ws: exl3_prefill.Workspace,
      blas_ws: u64, // cuBLAS workspace
@@ -6482,7 +6645,7 @@
      // the grouped EXL3 linears of decode-sized rows (1..128): rotated rows, split-K partials, each layer's counters
      gxh: u64 = 0, // fp16 [128, the largest group's sum of K]
      gz: u64 = 0, // fp32 [the largest group's split-K partials at 128 rows]
-@@ -393,6 +418,7 @@
+@@ -472,6 +497,7 @@ pub const Chunk = struct {
          // prefill.Workspace: the largest prompt GEMM's rotated input and W_q (fp16) over every layer, and the Hadamard
          var max_xk: usize = 0;
          var max_kn: usize = 0;
@@ -6490,17 +6653,20 @@
          for (e.w.layers) |lay| {
              var ls: [16]?weights.Linear = @splat(null);
              ls[0] = lay.wq_a;
-@@ -409,10 +435,20 @@
+@@ -488,13 +514,23 @@ pub const Chunk = struct {
                  const l = ol orelse continue;
                  max_xk = @max(max_xk, l.k);
                  max_kn = @max(max_kn, @as(usize, l.k) * l.n);
 +                max_wn = @max(max_wn, l.n);
              }
          }
--        ch.ws = .{ .xh = try a.take(cap * max_xk * 2), .w = try a.take(max_kn * 2), .h = try a.take(128 * 128 * 2) };
-+        const fast_pf = if (std.c.getenv("TF_DS_FP8_PREFILL")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+-        ch.ws = .{ .xh = 0, .w = 0, .h = 0 };
++        const fast_pf = if (std.c.getenv("TF_DS_FP8_PREFILL")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
 +        const ws_tmp = if (fast_pf) try a.take(cap * max_wn * 2) else 0;
-+        ch.ws = .{ .xh = try a.take(cap * max_xk * 2), .w = try a.take(max_kn * 2), .h = try a.take(128 * 128 * 2), .tmp = ws_tmp };
++        ch.ws = .{ .xh = 0, .w = 0, .h = 0, .tmp = ws_tmp };
+         try rg.take(a, 4, &ch.ws.xh, cap * max_xk * 2);
+         try rg.take(a, 0, &ch.ws.w, max_kn * 2);
+         ch.ws.h = try a.take(128 * 128 * 2);
          ch.blas_ws = try a.take(cublas.Blas.workspace_bytes);
 +        ch.fp8_x = 0; ch.fp8_xsc = 0; ch.fp8_raw = 0;
 +        if (e.w.layers.len > 0 and e.w.layers[0].wq_a.fp8_w != 0) {
@@ -6512,7 +6678,7 @@
          // grouped linears: every layer's counters (int32 [8 N / 128], zeros, left zero by each launch), the largest
          // group's rotated rows and partials at 128 rows
          var max_gk: usize = 0;
-@@ -420,9 +456,11 @@
+@@ -502,9 +538,11 @@ pub const Chunk = struct {
          ch.n_counters = 0;
          for (e.w.layers) |lay| try layerLinears(e, &ch, a, lay, &max_gk, &max_gz);
          {
@@ -6525,7 +6691,7 @@
              ch.head_x = try a.take(d * 2);
              ch.head_l = try a.take(l.n * 4);
              const hn = if (e.two) |t| t.hw[0] + t.hw[1] else l.n; // a rank's vocabulary half (2D: both pairs' parts)
-@@ -662,7 +700,12 @@
+@@ -746,7 +784,12 @@ pub fn begin(e: *const Engine, ch: *Chunk, ids: []const i64, start: usize, host_
      try upload(e, ch.ids, ids.ptr, n * 8);
      ch.pos = ch.pos0;
      try upload(e, ch.pos, host_pos.ptr, n * 8);
@@ -6539,7 +6705,7 @@
  }
  
  /// merge_image_embeddings on the chunk: each span row's embedding (in every one of the hc streams) replaced by its
-@@ -700,7 +743,30 @@
+@@ -784,7 +827,30 @@ pub fn attnMixes(e: *const Engine, ch: *Chunk, li: usize) !void {
  
  /// mm(layer, x, out_dtype) of m rows: the prompt GEMM beyond 128 rows, the layer's own group (GROUPED) up to 128.
  fn mmRows(e: *const Engine, ch: *const Chunk, m: usize, l: weights.Linear, x: u64, ldx: usize, out: u64, out_type: tri_markov.OutType, os: usize) !void {
@@ -6571,7 +6737,7 @@
      const dt: exl3_linear.DType = switch (out_type) {
          .bf16 => .bf16,
          .fp32 => .f32,
-@@ -743,7 +809,7 @@
+@@ -848,7 +914,7 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
      const ring_mode = n <= ring_extra and !(replay_floor and below);
      const one_split = !ring_mode and n <= tri.decode_rows;
      // attn_in: wq_a and wkv of x, one prompt GEMM each, or one group up to 128 rows
@@ -6580,7 +6746,7 @@
          try mm(e, ch, lay.wq_a, ch.x, c.hidden, ch.qa, .bf16, lay.wq_a.n);
          try mm(e, ch, lay.wkv, ch.x, c.hidden, ch.y, .bf16, hd);
      } else {
-@@ -1053,9 +1119,26 @@
+@@ -1145,9 +1211,26 @@ pub fn scale(hd: usize) f32 {
  }
  
  /// Comm.gather: [world, n, D] fp32 of every rank's partial, in rank order.
@@ -6608,17 +6774,67 @@
  }
  
  /// Layer `li`'s FFN mixes: hc_pre_pf with the gathered attention partials posted into the streams first; x the MoE's
-@@ -1131,6 +1214,7 @@
+@@ -1220,6 +1303,7 @@ pub const EngramHost = struct {
      w: []u8, // FP8 rows
      s: []u8, // their E8M0 scales
      rows: []u16, // bf16 [cap, (hi - lo) * head_dim]
 +    rows_pin: ?cuda.HostBuffer = null, // BEAST Phase 3: pinned decode Engram upload buffer (1.5 MiB)
      aio: ?*engram_aio.Aio = null, // a round's reads by Linux AIO on the tables' O_DIRECT descriptors (else the pool)
      paio: ?*engram_aio.Aio = null, // a prompt chunk's reads the same way, on a ring of its own (else the pool)
-     paio2: ?*engram_aio.Aio = null, // with paio, a second ring: half of a chunk's rows read from a thread of their own
+     // the rounds' Engram host time (ns, summed; a profile reads it): hashing, the table reads, the decode, the upload
+diff --git a/zig/src/families/dsv41/rdma.zig b/zig/src/families/dsv41/rdma.zig
+index 73ff3ee63..cc5d28708 100644
 --- a/zig/src/families/dsv41/rdma.zig
 +++ b/zig/src/families/dsv41/rdma.zig
-@@ -95,7 +95,7 @@
+@@ -25,12 +25,54 @@ const mtu_4096 = 5;
+ const wc_recv_rdma_with_imm = 129;
+ const host_register_portable = 0x01;
+ const host_register_devicemap = 0x02;
++const pr_set_timerslack: c_int = 29;
++const default_idle_ns: u64 = 2 * std.time.ns_per_s;
++const default_nap_ns: u64 = 100 * std.time.ns_per_us;
+ 
+-pub const Error = error{ VerbsFailed, PostFailed, BadInfo, TooLarge, Failed, NoHostRegister } || cuda.Error || fabric.verbs.Error || std.posix.MMapError || std.Thread.SpawnError;
++extern "c" fn prctl(option: c_int, arg2: c_ulong, arg3: c_ulong, arg4: c_ulong, arg5: c_ulong) c_int;
++
++pub const Error = error{ VerbsFailed, PostFailed, BadInfo, TooLarge, Failed, NoHostRegister, BadRdmaIdle, BadRdmaNap } || cuda.Error || fabric.verbs.Error || std.posix.MMapError || std.Thread.SpawnError;
++
++fn parseIdleNs(text: []const u8) Error!u64 {
++    const seconds = std.fmt.parseFloat(f64, text) catch return error.BadRdmaIdle;
++    if (!std.math.isFinite(seconds) or seconds < 0) return error.BadRdmaIdle;
++    const ns = seconds * @as(f64, @floatFromInt(std.time.ns_per_s));
++    if (ns > @as(f64, @floatFromInt(3600 * std.time.ns_per_s))) return error.BadRdmaIdle;
++    return @intFromFloat(ns);
++}
++
++fn envIdleNs() Error!u64 {
++    const raw = std.c.getenv("TF_RDMA_IDLE_S") orelse return default_idle_ns;
++    const text = std.mem.span(raw);
++    return if (text.len == 0) default_idle_ns else parseIdleNs(text);
++}
++
++fn parseNapNs(text: []const u8) Error!u64 {
++    const us = std.fmt.parseInt(u64, text, 10) catch return error.BadRdmaNap;
++    if (us < 1 or us > 1_000_000) return error.BadRdmaNap;
++    return us * std.time.ns_per_us;
++}
++
++fn envNapNs() Error!u64 {
++    const raw = std.c.getenv("TF_RDMA_NAP_US") orelse return default_nap_ns;
++    const text = std.mem.span(raw);
++    return if (text.len == 0) default_nap_ns else parseNapNs(text);
++}
++
++fn monotonicNs() u64 {
++    var ts: std.c.timespec = undefined;
++    _ = std.c.clock_gettime(.MONOTONIC, &ts);
++    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
++}
++
++fn nap(ns: u64) void {
++    const ts: std.c.timespec = .{ .sec = @intCast(ns / std.time.ns_per_s), .nsec = @intCast(ns % std.time.ns_per_s) };
++    _ = std.c.nanosleep(&ts, null);
++}
  
  /// The Python build's switches, with their defaults (TF_RDMA_SLOTS, TF_RDMA_STAGE_BLOCKS, ..., TF_RDMA_PDL as served).
  pub const Settings = struct {
@@ -6627,7 +6843,7 @@
      max_bytes: usize,
      gid_index: u8 = 5,
      stage_blocks: u32 = 16,
-@@ -124,9 +124,21 @@
+@@ -58,9 +100,21 @@ pub const Kernels = struct {
      stage: cuda.Function,
      collect: cuda.Function,
      collect_into: cuda.Function,
@@ -6650,18 +6866,21 @@
      }
  };
  
-@@ -217,6 +229,10 @@
+@@ -149,6 +203,13 @@ pub const Ring = struct {
+     running: std.atomic.Value(bool) = .init(false),
+     failed: std.atomic.Value(bool) = .init(false),
      why: [128]u8 = @splat(0),
-     /// The proxy's idle back-off: quiet for `idle_ns` (0: never nap), then sleep `nap_ns` between looks.
-     idle_ns: u64 = default_idle_ns,
-+    use_f16: bool = true,
++    /// The proxy's idle back-off: quiet for `idle_ns` (0: never nap), then sleep `nap_ns` between looks.
++    idle_ns: u64 = default_idle_ns,
++    use_f16: bool = false,
 +    rdma_prefetch: bool = true,
 +    active_spin: bool = true,
 +    active_round: std.atomic.Value(bool) = .init(false),
-     nap_ns: u64 = default_nap_ns,
++    nap_ns: u64 = default_nap_ns,
  
      // the metadata block: flags [slots][world], doorbell, sizes [slots], sent [slots], abort word
-@@ -257,10 +273,11 @@
+     fn flags(r: *const Ring) [*]u64 {
+@@ -186,10 +247,13 @@ pub const Ring = struct {
          errdefer recv.free(&hr);
          var meta = try Pinned.alloc(d, &hr, (s.slots * world + 1 + 2 * s.slots + 1) * 8);
          errdefer meta.free(&hr);
@@ -6669,13 +6888,15 @@
 +        var scalars = try cuda.DeviceBuffer.alloc(d, 128);
          errdefer scalars.free();
          try scalars.fill8(0, null);
--        r.* = .{ .d = d, .verbs = verbs, .k = k, .s = s, .rank = rank, .world = world, .hr = hr, .send = send, .recv = recv, .meta = meta, .scalars = scalars, .idle_ns = idle_ns, .nap_ns = nap_ns };
+-        r.* = .{ .d = d, .verbs = verbs, .k = k, .s = s, .rank = rank, .world = world, .hr = hr, .send = send, .recv = recv, .meta = meta, .scalars = scalars };
++        const idle_ns = try envIdleNs();
++        const nap_ns = try envNapNs();
 +        const act_spin = if (std.c.getenv("TF_RDMA_ACTIVE_SPIN")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
 +        r.* = .{ .d = d, .verbs = verbs, .k = k, .s = s, .rank = rank, .world = world, .hr = hr, .send = send, .recv = recv, .meta = meta, .scalars = scalars, .idle_ns = idle_ns, .nap_ns = nap_ns, .use_f16 = if (std.c.getenv("TF_RDMA_F16")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false, .rdma_prefetch = if (std.c.getenv("TF_DS_RDMA_PREFETCH")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true, .active_spin = act_spin };
          r.v = &r.verbs;
          errdefer for (r.nics[0..r.nd]) |*n| r.closeNic(n);
          for (devices) |name| {
-@@ -292,7 +309,7 @@
+@@ -219,7 +283,7 @@ pub const Ring = struct {
          };
          for (0..r.world) |p| {
              if (p == r.rank) continue;
@@ -6684,7 +6905,7 @@
              const qp = api.ibv_create_qp(pd, &init) orelse return error.VerbsFailed;
              nic.qps[p] = qp;
              var a: vabi.QpAttr = .{ .qp_state = vabi.qps_init, .port_num = 1, .qp_access_flags = vabi.access_remote_write };
-@@ -376,6 +393,10 @@
+@@ -295,6 +359,10 @@ pub const Ring = struct {
          r.proxy = try std.Thread.spawn(.{}, proxyLoop, .{r});
      }
  
@@ -6695,21 +6916,27 @@
      pub fn stop(r: *Ring) void {
          if (r.running.swap(false, .acq_rel)) if (r.proxy) |t| t.join();
          r.proxy = null;
-@@ -406,8 +427,13 @@
+@@ -330,25 +398,58 @@ pub const Ring = struct {
          var arrivals: seqs.Arrivals = .{ .nd = nd };
          var posted: u64 = 0;
          var wc: [64]vabi.Wc = undefined;
 +        var recv_used: [max_ranks][max_devices]u32 = @splat(@splat(0));
-         // A decode round's gathers come microseconds apart; only a long quiet spell naps. The first gather after one
-         // waits out at most one nap, and the next doorbell or completion spins again.
++        // A decode round's gathers come microseconds apart; only a long quiet spell naps. The first gather after one
++        // waits out at most one nap, and the next doorbell or completion spins again.
 +        // BEAST Phase 10.0 (9B cherry-pick): Pin RDMA proxy to 3.9 GHz Cortex-X925 (CPU 5 default) on 20-core container
 +        const proxy_cpu: u6 = if (std.c.getenv("TF_RDMA_PROXY_CPU")) |v| @intCast(@min(std.fmt.parseInt(usize, std.mem.span(v), 10) catch 5, 63)) else 5;
 +        var cpu_mask: usize = @as(usize, 1) << proxy_cpu;
 +        _ = std.os.linux.syscall3(.sched_setaffinity, 0, @sizeOf(usize), @intFromPtr(&cpu_mask));
-         const naps = r.idle_ns > 0;
-         if (naps) _ = prctl(pr_set_timerslack, 1000, 0, 0, 0); // 1 us, so a nap is about TF_RDMA_NAP_US
-         var quiet: u64 = 0; // passes with nothing posted or reaped
-@@ -420,19 +446,38 @@
++        const naps = r.idle_ns > 0;
++        if (naps) _ = prctl(pr_set_timerslack, 1000, 0, 0, 0); // 1 us, so a nap is about TF_RDMA_NAP_US
++        var quiet: u64 = 0; // passes with nothing posted or reaped
++        var quiet_since: u64 = monotonicNs();
++        var drowsy = false;
++
+         while (r.running.load(.monotonic)) {
+             const ring = @atomicLoad(u64, r.doorbell(), .acquire);
++            var busy = posted < ring;
+             while (posted < ring) {
                  const q = posted + 1;
                  const slot: usize = @intCast(q % r.s.slots);
                  const n = @atomicLoad(u64, &r.sizes()[slot], .acquire);
@@ -6755,7 +6982,15 @@
                  }
                  posted = q;
              }
-@@ -456,24 +501,41 @@
+@@ -358,6 +459,7 @@ pub const Ring = struct {
+                     r.fail("ibv_poll_cq failed");
+                     return;
+                 }
++                busy = busy or k > 0;
+                 for (wc[0..@intCast(k)]) |w| {
+                     if (w.status != vabi.wc_success) {
+                         r.fail(r.v.statusText(w.status));
+@@ -371,15 +473,49 @@ pub const Ring = struct {
                          const got = arrivals.arrive(p, d, w.imm_data);
                          var q = got.from;
                          while (q <= got.to) : (q += 1) @atomicStore(u64, r.flagAt(q, p), q, .release);
@@ -6776,15 +7011,6 @@
                      }
                  }
              }
--            if (!naps) continue;
--            if (busy) {
--                drowsy = false;
--                quiet = 0;
--                continue;
--            }
--            if (drowsy) {
--                nap(r.nap_ns);
--                continue;
 +            if (r.active_spin) {
 +                if (busy or r.active_round.load(.acquire)) {
 +                    drowsy = false;
@@ -6807,11 +7033,19 @@
 +                    nap(r.nap_ns);
 +                    continue;
 +                }
-             }
-             quiet += 1;
-             if (quiet == 1) {
-@@ -497,6 +559,10 @@
++            }
++            quiet += 1;
++            if (quiet == 1) {
++                quiet_since = monotonicNs();
++            } else if ((quiet & 1023) == 0 and monotonicNs() -% quiet_since > r.idle_ns) {
++                drowsy = true;
++            }
++
+         }
      }
+ 
+@@ -399,6 +535,10 @@ pub const Ring = struct {
+ 
      /// recv [world x n4 float4] <- every rank's send [n4 float4] (fp32, 16-byte aligned), on `stream`.
      pub fn gather(r: *Ring, stream: cuda.Stream, send: DevicePtr, n4: u32, recv: DevicePtr) Error!void {
 +        return r.gatherPrefetch(stream, send, n4, recv, .{ 0, 0 }, .{ 0, 0 });
@@ -6821,7 +7055,7 @@
          if (r.failure() != null) return error.Failed;
          if (@as(usize, n4) * 16 > r.s.max_bytes) return error.TooLarge;
          const own: DevicePtr = if (r.s.own_early) recv + @as(u64, r.rank) * n4 * 16 else 0;
-@@ -517,11 +583,176 @@
+@@ -419,12 +559,177 @@ pub const Ring = struct {
          a.add(@as(c_int, @intFromBool(r.s.own_early)));
          a.add(@as(c_int, @intFromBool(r.s.unroll)));
          a.add(@as(c_int, @intFromBool(r.s.pdl)));
@@ -6835,7 +7069,6 @@
          const blocks = std.math.clamp((@as(u64, n4) * r.world + per - 1) / per, 1, r.s.collect_blocks);
          try cuda.launch.launch(r.k.collect, .{ .grid = .{ .x = @intCast(blocks), .y = 1, .z = 1 }, .block = .{ .x = collect_threads, .y = 1, .z = 1 }, .pdl = r.s.pdl }, stream, &a);
      }
--    /// A rank's slice in `dsts` (its rows `row4` float4 wide, `stride4` apart; ptr 0: not copied out).
 +    /// BEAST Phase 16 Eq. 3: Single-stream exact FP32 wave stage (wave in {0, 1}) with strided own_dst.
 +    pub fn stageWaveF32Into(r: *Ring, stream: cuda.Stream, wave: usize, send: DevicePtr, n4: u32, own: DevicePtr, own_row4: u32, own_stride4: u64) Error!void {
 +        if (r.failure() != null) return error.Failed;
@@ -6996,10 +7229,12 @@
 +        try cuda.launch.launch(r.k.collect_f16, .{ .grid = .{ .x = @intCast(blocks), .y = 1, .z = 1 }, .block = .{ .x = collect_threads, .y = 1, .z = 1 }, .pdl = r.s.pdl }, stream, &a);
 +    }
 +        /// A rank's slice in `dsts` (its rows `row4` float4 wide, `stride4` apart; ptr 0: not copied out).
+ 
+-    /// A rank's slice in `dsts` (its rows `row4` float4 wide, `stride4` apart; ptr 0: not copied out).
      pub const Dst = struct { ptr: DevicePtr = 0, row4: u32 = 0, stride4: u64 = 0 };
+ 
      /// Every rank's [rows, w_p] fp32 slice straight into dsts[p]; `send` is this rank's slice, contiguous. Every rank
-     /// names the same widths, so each peer's ring slot holds rows x w_p floats.
-@@ -556,6 +787,10 @@
+@@ -460,6 +765,10 @@ pub const Ring = struct {
          a.add(r.probe());
          a.add(r.metaDev(r.abortWord()));
          a.add(@as(c_int, @intFromBool(r.s.pdl)));
@@ -7010,9 +7245,9 @@
          const per = collect_threads * r.s.collect_grain;
          const blocks = std.math.clamp((copy4 + per - 1) / per, 1, r.s.collect_blocks);
          try cuda.launch.launch(r.k.collect_into, .{ .grid = .{ .x = @intCast(blocks), .y = 1, .z = 1 }, .block = .{ .x = collect_threads, .y = 1, .z = 1 }, .pdl = r.s.pdl }, stream, &a);
-@@ -564,6 +799,9 @@
-         return if (r.s.probing) r.scalar(16) else 0;
+@@ -470,6 +779,9 @@ pub const Ring = struct {
      }
+ 
      fn stage(r: *Ring, stream: cuda.Stream, send: DevicePtr, n4: u32, own: DevicePtr, own_row4: u32, own_stride4: u64) Error!void {
 +        return r.stageWith(r.k.stage, stream, send, n4, own, own_row4, own_stride4);
 +    }
@@ -7020,20 +7255,19 @@
          var a: cuda.Args = .{};
          a.add(send);
          a.add(@as(c_int, @intCast(n4)));
-@@ -583,7 +821,7 @@
+@@ -489,7 +801,7 @@ pub const Ring = struct {
          a.add(@as(c_longlong, @intCast(own_stride4)));
          a.add(@as(c_int, @intFromBool(r.s.pdl)));
          const blocks = std.math.clamp((@as(u64, n4) + 1023) / 1024, 1, r.s.stage_blocks);
 -        try cuda.launch.launch(r.k.stage, .{ .grid = .{ .x = @intCast(blocks), .y = 1, .z = 1 }, .block = .{ .x = stage_threads, .y = 1, .z = 1 }, .pdl = r.s.pdl }, stream, &a);
 +        try cuda.launch.launch(fn_k, .{ .grid = .{ .x = @intCast(blocks), .y = 1, .z = 1 }, .block = .{ .x = stage_threads, .y = 1, .z = 1 }, .pdl = r.s.pdl }, stream, &a);
      }
+ 
      /// (stage, doorbell to every flag, copy-out) mean ns over the probed gathers and their count; resets the sums.
-     pub fn probes(r: *Ring) Error![4]f64 {
-@@ -599,9 +837,15 @@
+@@ -507,10 +819,16 @@ fn postRecv(ctx: *vabi.Context, qp: *vabi.Qp) Error!void {
      var bad: ?*vabi.RecvWr = null;
      if (ctx.ops.post_recv(qp, &wr, &bad) != 0) return error.PostFailed;
  }
--fn postWrite(ctx: *vabi.Context, qp: *vabi.Qp, local: []const u8, lkey: u32, remote: u64, rkey: u32, q: u64) Error!void {
 +fn postRecvBatch(ctx: *vabi.Context, qp: *vabi.Qp, comptime n: usize) Error!void {
 +    var wrs: [n]vabi.RecvWr = @splat(.{});
 +    for (0..n - 1) |i| wrs[i].next = &wrs[i + 1];
@@ -7041,15 +7275,19 @@
 +    if (ctx.ops.post_recv(qp, &wrs[0], &bad) != 0) return error.PostFailed;
 +}
 +fn postWriteImm(ctx: *vabi.Context, qp: *vabi.Qp, local: []const u8, lkey: u32, remote: u64, rkey: u32, q: u64, imm: u32) Error!void {
+ 
+-fn postWrite(ctx: *vabi.Context, qp: *vabi.Qp, local: []const u8, lkey: u32, remote: u64, rkey: u32, q: u64) Error!void {
      var sge: vabi.Sge = .{ .addr = @intFromPtr(local.ptr), .length = @intCast(local.len), .lkey = lkey };
 -    var wr: vabi.SendWr = .{ .wr_id = q, .sg_list = @ptrCast(&sge), .num_sge = @intFromBool(local.len > 0), .opcode = vabi.wr_rdma_write_imm, .send_flags = vabi.send_signaled, .imm_data = seqs.immediate(q), .remote_addr = remote, .rkey = rkey };
 +    var wr: vabi.SendWr = .{ .wr_id = q, .sg_list = @ptrCast(&sge), .num_sge = @intFromBool(local.len > 0), .opcode = vabi.wr_rdma_write_imm, .send_flags = if (local.len <= 256) @as(u32, vabi.send_signaled | vabi.send_inline) else @as(u32, vabi.send_signaled), .imm_data = imm, .remote_addr = remote, .rkey = rkey };
      var bad: ?*vabi.SendWr = null;
      if (ctx.ops.post_send(qp, &wr, &bad) != 0) return error.PostFailed;
  }
+diff --git a/zig/src/families/dsv41/rdma_seq.zig b/zig/src/families/dsv41/rdma_seq.zig
+index 535ccf967..8cc3d4609 100644
 --- a/zig/src/families/dsv41/rdma_seq.zig
 +++ b/zig/src/families/dsv41/rdma_seq.zig
-@@ -14,15 +14,24 @@
+@@ -14,15 +14,24 @@ pub fn part(n: u64, nd: u32, d: u32) struct { off: u64, len: u64 } {
  }
  
  /// The immediate a write carries: its sequence's low 32 bits, in network order as the Python build's ring sends it.
@@ -7079,7 +7317,7 @@
      return q;
  }
  
-@@ -35,7 +44,14 @@
+@@ -35,7 +44,14 @@ pub const Arrivals = struct {
      /// A receive completion from `peer` on device `d`: the sequences `from`..`to` (inclusive; none when from > to) whose
      /// every part is now in, to publish in order (a peer may already be a gather ahead on one device).
      pub fn arrive(a: *Arrivals, peer: usize, d: usize, imm: u32) struct { from: u64, to: u64 } {
@@ -7095,7 +7333,7 @@
          var in = a.got[peer][0];
          for (a.got[peer][1..a.nd]) |g| in = @min(in, g);
          const from = a.published[peer] + 1;
-@@ -50,16 +66,25 @@
+@@ -50,16 +66,25 @@ pub const Sends = struct {
      slots: u32,
      seq: [max_slots]u64 = @splat(0),
      done: [max_slots]u32 = @splat(0),
@@ -7123,6 +7361,8 @@
      }
  };
  
+diff --git a/zig/src/families/dsv41/round.zig b/zig/src/families/dsv41/round.zig
+index 0646e0a9f..a6d744a57 100644
 --- a/zig/src/families/dsv41/round.zig
 +++ b/zig/src/families/dsv41/round.zig
 @@ -13,6 +13,7 @@
@@ -7133,7 +7373,7 @@
  const weights = @import("weights.zig");
  const tri = @import("tri.zig");
  const tri_basic = @import("tri_basic.zig");
-@@ -77,6 +78,7 @@
+@@ -76,6 +77,7 @@ pub const Rows = struct {
      bases: ?[]const i64 = null,
      ends: ?[]const i64 = null,
      windows: ?[]const Window = null,
@@ -7141,7 +7381,7 @@
  
      fn slotOf(r: Rows, i: usize) i64 {
          return if (r.slots) |v| v[i] else 0;
-@@ -90,7 +92,7 @@
+@@ -89,7 +91,7 @@ pub const Rows = struct {
  };
  
  /// A window of a concurrent round: its first row, its rows, its stream's ids through the window (Engram's n-grams).
@@ -7150,7 +7390,7 @@
  
  /// The index tensors rounds.py's _ix makes from a round's inputs, by row (int64 [R] each, gi [R, 2]).
  const Glue = enum(u8) { wslot, wbase, cbase1, ctarget1, gpos1, vis1, cbase2, ctarget2, gpos2, vis2, rslot, gi };
-@@ -158,6 +160,8 @@
+@@ -157,6 +159,8 @@ pub const Round = struct {
      xb: u64, // fp16 [R, wo_b.k]: wo_b's rotated input rows (wo_a's epilogue writes them)
      u: u64, // bf16 [R, groups * o_lora]
      pa: u64, // fp32 [R, D]
@@ -7159,7 +7399,7 @@
      ga: u64, // fp32 [world, R, D]
      // MoE
      gl: u64, // fp32 [R, D / 256, experts]: the gate's chunk sums
-@@ -175,7 +179,92 @@
+@@ -174,7 +178,93 @@ pub const Round = struct {
      hl: u64, // fp32 [R, columns]
      hg: u64, // fp32 [world, R, columns]
      logits: u64, // fp32 [R, world * columns]: the rows' logits, the ranks' columns in rank order
@@ -7168,7 +7408,7 @@
 +    glue_pin: ?cuda.HostBuffer = null, // BEAST Phase 3: pinned host buffer for setGlue
 +    anchor_mask: u64 = 0, // BEAST Phase 5A.1: device u64 bitmask of step-0 Anchor rows (CUDA-Graph-safe)
 +    batch_bf16: bool = false, // BEAST Phase 8.2: true on multi-stream / R>=12 rounds
-+    moe_budget: i32 = 12, // TF_DS_MOE_BUDGET (default 12, 0=off)
++    moe_budget: i32 = 0, // TF_DS_MOE_BUDGET (default 0=off, opt-in)
 +    moe_tau: f32 = 0.88, // TF_DS_MOE_TAU (default 0.88)
      taps: u64, // bf16 [R, taps * D]
 +    // BEAST Phase 11.2: Layer-12 PCSSP Probe (TF_DS_PCSSP_L12=1)
@@ -7228,6 +7468,7 @@
 +    target_head_fast_en: bool = false,
 +    target_head_margin: f32 = 2.0,
 +    round_greedy: bool = true,
++    round_full_logits: bool = false,
 +    head_fast_active: bool = false,
 +    xc_tight: u64 = 0,
 +    split_wo_en: bool = false,
@@ -7252,7 +7493,7 @@
      // wo_a's suh concatenated a layer (wo_a_rot: torch.cat of the slices' suh, cached on the layer)
      wo_suh: []u64,
      sink: tri_hc.Sink,
-@@ -281,6 +370,8 @@
+@@ -284,6 +374,8 @@ pub const Round = struct {
          rd.xb = try a.take(R * l0.wo_b.k * 2);
          rd.u = try a.take(R * l0.groups * l0.wo_a[0].n * 2);
          rd.pa = try a.take(R * d * 4);
@@ -7261,7 +7502,7 @@
          rd.ga = try a.take(e.world * R * d * 4);
          rd.gl = try a.take(R * (d / 256) * c.experts * 4);
          rd.pick = try a.take(R * e.slots() * 4);
-@@ -305,7 +396,193 @@
+@@ -308,7 +400,197 @@ pub const Round = struct {
          rd.hl = try a.take(R * w.head.n * 4);
          rd.hg = try a.take(e.world * R * hh * 4);
          rd.logits = try a.take(R * e.world * hh * 4);
@@ -7270,7 +7511,7 @@
 +        rd.glue_pin = try cuda.HostBuffer.alloc(e.d, (glue_n * max_rows + 8 * max_rows + 4) * 8);
 +        rd.anchor_mask = try a.take(8);
 +        rd.batch_bf16 = false;
-+        rd.moe_budget = if (std.c.getenv("TF_DS_MOE_BUDGET")) |v| (std.fmt.parseInt(i32, std.mem.span(v), 10) catch 12) else 12;
++        rd.moe_budget = if (std.c.getenv("TF_DS_MOE_BUDGET")) |v| (std.fmt.parseInt(i32, std.mem.span(v), 10) catch 0) else 0;
 +        rd.moe_tau = if (std.c.getenv("TF_DS_MOE_TAU")) |v| (std.fmt.parseFloat(f32, std.mem.span(v)) catch 0.88) else 0.88;
          rd.taps = try a.take(R * @max(c.dspark_taps.slice().len, 1) * d * 2);
 +        rd.pcssp_en = false;
@@ -7303,14 +7544,16 @@
 +        rd.p12_dump_en = false;
 +        rd.p12_h15_buf = 0;
 +        rd.p12_hist_dev = 0;
-+        const bp_env: i32 = if (std.c.getenv("TF_DS_HOT_BITPLANE")) |v| (std.fmt.parseInt(i32, std.mem.span(v), 10) catch 0) else 0;
++        const bp_raw = std.c.getenv("TF_DS_HOTBP_MODE") orelse std.c.getenv("TF_DS_HOT_BITPLANE");
++        const bp_env: i32 = if (bp_raw) |v| (std.fmt.parseInt(i32, std.mem.span(v), 10) catch 0) else 0;
 +        rd.hot_bitplane_mode = if (w.layers.len > 0 and w.layers[0].hot_shadow_map != 0 and (bp_env >= 1 and bp_env <= 3)) bp_env else 0;
 +        rd.eff_bp_mode = rd.hot_bitplane_mode;
 +        const default_tau: f32 = if (rd.hot_bitplane_mode == 2) 0.35 else 0.25;
 +        rd.hot_bp_tau = if (std.c.getenv("TF_DS_HOT_BP_TAU")) |v| (std.fmt.parseFloat(f32, std.mem.span(v)) catch default_tau) else default_tau;
 +        rd.hot_bp3_conf_tau = if (std.c.getenv("TF_DS_HOT_BP3_CONF")) |v| (std.fmt.parseFloat(f64, std.mem.span(v)) catch 0.78) else 0.78;
 +        rd.igdrem_min_r = if (std.c.getenv("TF_DS_IGDREM_MIN_R")) |v| @max(@as(usize, 3), (std.fmt.parseInt(usize, std.mem.span(v), 10) catch 3)) else 3;
-+        const cm_env: i32 = if (std.c.getenv("TF_DS_COALESCED_TOPK")) |v| (std.fmt.parseInt(i32, std.mem.span(v), 10) catch 0) else 0;
++        const cm_raw = std.c.getenv("TF_DS_COAL_MODE") orelse std.c.getenv("TF_DS_COALESCED_TOPK");
++        const cm_env: i32 = if (cm_raw) |v| (std.fmt.parseInt(i32, std.mem.span(v), 10) catch 0) else 0;
 +        rd.coalesce_mode = if (cm_env >= 1 and cm_env <= 4) cm_env else 0;
 +        const def_t0: f32 = if (rd.coalesce_mode >= 3) 0.105 else if (rd.coalesce_mode == 2) 0.095 else 0.075;
 +        const def_ts: f32 = if (rd.coalesce_mode >= 3) 0.150 else if (rd.coalesce_mode == 2) 0.135 else 0.115;
@@ -7405,7 +7648,9 @@
 +                    const d_p = std.mem.readInt(u32, hdr[8..12], .little);
 +                    const r_p = std.mem.readInt(u32, hdr[12..16], .little);
 +                    const tau_f: f32 = @bitCast(std.mem.readInt(u32, hdr[16..20], .little));
-+                    if (d_p == d and r_p > 0 and r_p <= 128) {
++                    if (r_p > 64) {
++                        std.debug.print("BEAST_12_IGDREM_INIT error: probe rank={d} exceeds max supported rank 64 (expected 665,892-byte rank=32 P11P1201 pack)\n", .{r_p});
++                    } else if (d_p == d and r_p > 0 and r_p <= 64) {
 +                        const ab_b: usize = @as(usize, r_p) * d * 2;
 +                        const fc1w_b: usize = 64 * (@as(usize, r_p) + 7) * 4;
 +                        const tmp = try std.heap.page_allocator.alloc(u8, ab_b);
@@ -7455,7 +7700,7 @@
          // wo_a_rot's suh: the slices' suh one after another (torch.cat's bytes)
          rd.wo_suh = try gpa.alloc(u64, w.layers.len);
          for (w.layers, 0..) |lay, li| {
-@@ -457,9 +734,15 @@
+@@ -468,9 +750,15 @@ pub const Round = struct {
  /// rounds.py _ix's tensors for these rows (each row's slot and extent), made on the host and uploaded in one copy.
  fn setGlue(e: *const Engine, rd: *Round, rows: Rows) !void {
      const R = rows.ids.len;
@@ -7472,7 +7717,7 @@
      for (0..R) |i| {
          const p = rows.pos[i];
          const at = struct {
-@@ -469,31 +752,65 @@
+@@ -480,31 +768,65 @@ fn setGlue(e: *const Engine, rd: *Round, rows: Rows) !void {
          }.f;
          const slot = rows.slotOf(i);
          const base = rows.baseOf(i);
@@ -7528,7 +7773,8 @@
 +            hg[gi0 + 2 * i] = slot * raw + @mod(groups * 2, raw);
 +            hg[gi0 + 2 * i + 1] = slot * raw + @mod(groups * 2 + 1, raw);
 +        }
-+    }
+     }
+-    try prompt.upload(e, rd.glue, &hg, hg.len * 8);
 +    if (rows.parents) |pars| {
 +        const ppos_slot = glue_n * max_rows + 5 * max_rows + 2;
 +        const ppos_buf = gpin_i64[ppos_slot ..][0..max_rows];
@@ -7548,8 +7794,7 @@
 +        try prompt.upload(e, rd.tree_prefix_pos, ppos_buf.ptr, R * 8);
 +        try prompt.upload(e, rd.anc_mask, anc_u32.ptr, R * 4);
 +        try prompt.upload(e, rd.parents_dev, par_i32.ptr, R * 4);
-     }
--    try prompt.upload(e, rd.glue, &hg, hg.len * 8);
++    }
 +    try prompt.upload(e, rd.glue, hg.ptr, hg.len * 8);
      // RoundDecoder.set: [ids, pos, slots, base, end] in one [5, R] copy
 -    var in: [5 * max_rows]i64 = @splat(0);
@@ -7558,7 +7803,7 @@
      for (0..R) |i| {
          in[i] = rows.ids[i];
          in[R + i] = rows.pos[i];
-@@ -501,7 +818,7 @@
+@@ -512,7 +834,7 @@ fn setGlue(e: *const Engine, rd: *Round, rows: Rows) !void {
          in[3 * R + i] = rows.baseOf(i);
          in[4 * R + i] = rows.endOf(i);
      }
@@ -7567,7 +7812,7 @@
      rd.ids = rd.inputs;
      rd.pos = rd.inputs + R * 8;
  }
-@@ -722,6 +1039,15 @@
+@@ -733,6 +1055,15 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches,
          .ring_rows = ring_rows,
          .rot = .{ .cos = rope.cos, .sin = rope.sin, .rd = rd_dim, .suh = rd.wo_suh[li], .xh = rd.xhwo, .gh = gk / hd },
          .parts = .{ .pm = rd.pm_, .pl = rd.pl_, .po = rd.po_ },
@@ -7583,20 +7828,20 @@
      });
      try rd.mark(e, .a_core);
      var calls: [exl3_linear.gmax]exl3_linear.Call = undefined;
-@@ -738,10 +1064,29 @@
+@@ -749,10 +1080,29 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches,
      try rd.mark(e, .a_woa);
      if (e.two) |tw| try round2d.woExchange(tw, e, rd.xb, R); // 2D: the column partner's half of wo_b's input rows
      try rd.mark(e, .a_x);
 -    var cb_call = [_]exl3_linear.Call{.{ .layer = lay.wo_b, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = rd.xb, .y = rd.pa, .ldy = @intCast(lay.wo_b.n), .y_dtype = .f32, .counters = 0 }};
 -    try prompt.groupedRotated(e, ch, R, &cb_call);
 -    // the prefetch behind wo_b: the ffn mix's weights, the router, the shared expert's gate
--    try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, lay.experts.shared_gate, lay.experts.shared_up, lay.experts.shared_down }, prefetch_budget / 2);
+-    if (l2_skip & 2 == 0) try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, lay.experts.shared_gate, lay.experts.shared_up, lay.experts.shared_down }, l2_mb[1] << 20);
 +    const skip_wo_b = rd.split_wo_en and e.two == null and e.ring != null and !rd.batch_bf16 and !(rd.dual_wave_en and rd.batch_bf16 and !rd.igdrem_active and rd.side != null and R >= rd.dual_wave_min_r);
 +    if (!skip_wo_b) {
 +        var cb_call = [_]exl3_linear.Call{.{ .layer = lay.wo_b, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = rd.xb, .y = rd.pa, .ldy = @intCast(lay.wo_b.n), .y_dtype = .f32, .counters = 0 }};
 +        try prompt.groupedRotated(e, ch, R, &cb_call);
 +        // the prefetch behind wo_b: the ffn mix's weights, the router, the shared expert's gate
-+        try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, lay.experts.shared_gate, lay.experts.shared_up, lay.experts.shared_down }, prefetch_budget / 2);
++        if (l2_skip & 2 == 0) try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, lay.experts.shared_gate, lay.experts.shared_up, lay.experts.shared_down }, l2_mb[1] << 20);
 +    }
 +}
 +
@@ -7617,7 +7862,7 @@
  }
  
  /// Model.moe of a decode window (shared_side off: SHARED_OVERLAP unset in the served lane): the gate's chunk sums
-@@ -753,6 +1098,28 @@
+@@ -764,6 +1114,28 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
      const sl = e.slots();
      const kc = try tri_norm.rowmmGate(e.t, rd.x, c.hidden, lay.gate_w, rd.gl, R, c.hidden, c.experts);
      try tri_norm.route(e.t, rd.gl, kc, lay.gate_b, c.top_k, c.routed_scaling, lay.experts.count - 1, rd.pick, rd.mw, R, c.experts, sl);
@@ -7644,9 +7889,9 @@
 +        try e.ops.budgetMoeTopk(e.s, rd.pick, rd.mw, rd.anchor_mask, R, sl, c.top_k, c.experts, rd.moe_budget, rd.moe_tau);
 +    }
      try rd.mark(e, .m_rt);
-     if (e.two) |tw| {
-         // 2D (round2d.experts, the profile's marks between): gate / up, the intermediate's exchange, down
-@@ -761,6 +1128,8 @@
+     if (e.two) |tw| if (tw.ir != 0) {
+         // 2D with the parity split: the rest's gate / up in the main launch (else beside it), the packs exchanged and
+@@ -783,6 +1155,8 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
          try tw.catRank(e, ch.xsd.xd, tw.xd_full, R * ch.xsd.slots, tw.gu, 2);
          try rd.mark(e, .m_x);
          try exl3_experts2d.decodeDown(e.ex, e.s, lay.experts, ch.xsd, tw.xd_full, rd.pick, rd.mw, rd.pm, R);
@@ -7655,37 +7900,72 @@
      } else try exl3_experts.decode(e.ex, e.s, lay.experts, ch.xsd, rd.x, c.hidden, rd.pick, rd.mw, rd.pm, R, c.swiglu_limit);
      // the prefetch behind the experts: the next layer's attention mix and input linears (an Engram layer: the first
      // 4 MiB of its wkv), after the last layer the head
-@@ -771,7 +1140,10 @@
+@@ -793,7 +1167,10 @@ fn moe(e: *const Engine, rd: *Round, ch: *const Chunk, li: usize) !void {
          } else {
-             try rd.prefetch(e, &.{ .{ nx.hc_attn[0], hcFnBytes(c) }, linearBytes(nx.wq_a), linearBytes(nx.wkv), if (nx.comp_wkv) |x| linearBytes(x) else .{ 0, 0 }, if (nx.comp_wgate) |x| linearBytes(x) else .{ 0, 0 }, linearBytes(nx.wq_b) }, prefetch_budget);
+             if (l2_skip & 4 == 0) try rd.prefetch(e, &.{ .{ nx.hc_attn[0], hcFnBytes(c) }, linearBytes(nx.wq_a), linearBytes(nx.wkv), if (nx.comp_wkv) |x| linearBytes(x) else .{ 0, 0 }, if (nx.comp_wgate) |x| linearBytes(x) else .{ 0, 0 }, linearBytes(nx.wq_b) }, l2_mb[2] << 20);
          }
--    } else try rd.prefetch(e, &.{linearBytes(e.w.head)}, prefetch_budget);
+-    } else try rd.prefetch(e, &.{linearBytes(e.w.head)}, l2_mb[2] << 20);
 +    } else {
 +        const pref_h = if (rd.head_fast_active and e.w.head_k2 != null) e.w.head_k2.? else e.w.head;
-+        try rd.prefetch(e, &.{linearBytes(pref_h)}, prefetch_budget);
++        if (l2_skip & 4 == 0) try rd.prefetch(e, &.{linearBytes(pref_h)}, l2_mb[2] << 20);
 +    }
  }
  
  /// An EXL3 linear's words: their first byte and length (k * n values of k2 / 2 bits).
-@@ -864,7 +1236,7 @@
-     eviction_reported: bool = false,
-     recovery: graph_fallback.Capture(graph_fallback.Cuda, Key),
+@@ -887,8 +1264,8 @@ pub const Graphs = struct {
+     gpa: std.mem.Allocator,
+     map: std.AutoHashMapUnmanaged(Key, Entry) = .empty,
  
 -    pub const Key = struct { rows: u32, bucket: u64, stretch: u32 };
-+    pub const Key = struct { rows: u32, bucket: u64, stretch: u32, bf16: bool = false, pcssp: bool = false, dual_wave: bool = false, igdrem: bool = false, hot_bp: u2 = 0, sh_ov: bool = false, tree: bool = false, coal: u3 = 0, split_wo: bool = false, head_fast: bool = false };
-     const Entry = struct { exec: cuda.graph.Exec, start: Carry, end: Carry, last_use: u64 };
+-    const Entry = struct { exec: cuda.graph.Exec, start: Carry, end: Carry };
++    pub const Key = struct { rows: u32, bucket: u64, stretch: u32, bf16: bool = false, pcssp: bool = false, dual_wave: bool = false, igdrem: bool = false, hot_bp: u2 = 0, sh_ov: bool = false, tree: bool = false, coal: u3 = 0, split_wo: bool = false, head_fast: bool = false, full_logits: bool = false };
++    const Entry = struct { exec: cuda.graph.Exec, start: Carry, end: Carry, last_use: u64 };
  
      pub fn init(gpa: std.mem.Allocator) Graphs {
-@@ -885,7 +1257,7 @@
+         return .{ .gpa = gpa };
+@@ -906,6 +1283,41 @@ pub const Graphs = struct {
+         return g.map.count();
      }
  
-     fn capacity(e: *const Engine) usize {
--        return e.round_rows * (e.c.engram_layers.slice().len + 1) * 2;
++    fn capacity(e: *const Engine) usize {
 +        return e.round_rows * (e.c.engram_layers.slice().len + 3) * 6;
-     }
- 
-     fn stamp(g: *Graphs) u64 {
-@@ -981,6 +1353,28 @@
++    }
++
++    fn stamp(g: *Graphs) u64 {
++        g.serial += 1;
++        return g.serial;
++    }
++
++    fn makeRoom(g: *Graphs, e: *const Engine) !void {
++        const limit = capacity(e);
++        std.debug.assert(limit > 0);
++        if (g.map.count() < limit) return;
++        // CUDA permits destroying an in-flight exec but defers its release. Every stretch joins its side
++        // streams to e.s; finish queued uses before eviction and replacement capture to bound pending retention.
++        try e.s.synchronize();
++        while (g.map.count() >= limit) {
++            var it = g.map.iterator();
++            var oldest = it.next().?;
++            while (it.next()) |en| {
++                if (en.value_ptr.last_use < oldest.value_ptr.last_use) oldest = en;
++            }
++            const key = oldest.key_ptr.*;
++            const exec = oldest.value_ptr.exec;
++            // Keep ownership until the driver accepts destruction; only a completed eviction is reported.
++            try exec.d.check(exec.d.api.cuGraphExecDestroy(exec.handle), "cuGraphExecDestroy");
++            _ = g.map.fetchRemove(key).?;
++            if (!g.eviction_reported) {
++                g.eviction_reported = true;
++                std.debug.print("TF_DSV41_GRAPH_CACHE_EVICTION limit={d} retained={d}\n", .{ limit, g.count() });
++            }
++        }
++    }
++
++
+     fn run(g: *Graphs, key: Key, e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, rings: []const u64, cy: *Carry, li: usize, end: usize) !void {
+         if (g.map.getPtr(key)) |en| {
+             if (!std.meta.eql(en.start, cy.*)) return error.GraphStateMismatch;
+@@ -943,6 +1355,28 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
      const R = rows.ids.len;
      if (R == 0 or R > e.round_rows or rows.pos.len != R) return error.BadRound;
      rd.r = R;
@@ -7703,7 +7983,7 @@
 +    const do_dw_round = rd.dual_wave_en and rd.batch_bf16 and !do_pcssp and !do_igdrem and e.two == null and e.ring != null and rd.side != null and R >= rd.dual_wave_min_r;
 +    rd.igdrem_active = do_igdrem;
 +    rd.igdrem_last_used = do_igdrem;
-+    const full_logits_f = if (std.c.getenv("TF_DS_FULL_LOGITS")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
++    const full_logits_f = rd.round_full_logits or (if (std.c.getenv("TF_DS_FULL_LOGITS")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false);
 +    const use_head_fast = rd.target_head_fast_en and rd.round_greedy and n_wins_p8 == 1 and R <= 10 and e.w.head_k2 != null and probe == null and e.two == null and !full_logits_f;
 +    rd.head_fast_active = use_head_fast;
 +    if (do_igdrem or do_pcssp) {
@@ -7714,7 +7994,7 @@
      // kernels.round_rows(): up to the round's bound its rows take the row-invariant decode kernels
      const bound = tri.decode_rows;
      tri.decode_rows = e.round_rows;
-@@ -992,6 +1386,22 @@
+@@ -954,6 +1388,22 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
      rd.has_cblk = false;
      rd.kk = 0;
      try setGlue(e, rd, rows);
@@ -7735,9 +8015,9 @@
 +    }
 +    if (w.embed_cache) |ec| try ec.stageRound(e.s, rows.ids);
      var cy: Carry = .{ .h = rd.h, .spare = rd.h_alt, .pre = rd.pre, .pre_f = rd.pre_f };
-     // Hash both layers after the first stretch. For packed TP2 graph rounds, leave the second
-     // local AIO submission until the middle stretch has been issued and can cover it.
-@@ -1024,7 +1434,9 @@
+     // the round's Engram reads, every layer's at once (AIO): hashed and submitted once the first stretch is issued
+     // (its GPU time covers the reads), landed on the host before each Engram layer's stretch
+@@ -966,7 +1416,9 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
      rd.launch_mark = cuda.launch.count;
      while (li < w.layers.len) : (sn += 1) {
          var end = li + 1;
@@ -7746,9 +8026,9 @@
 +            if (do_pcssp and end == 12) break;
 +        }
          if (w.layers[li].engram_wkv != null) {
-             if (!ahead) try engramAhead(e, eh orelse return error.NoEngramTables, seq, rows, &ah, stagger_second);
+             if (!ahead) try engramAhead(e, eh orelse return error.NoEngramTables, seq, rows, &ah);
              ahead = true;
-@@ -1032,11 +1444,40 @@
+@@ -974,13 +1426,49 @@ pub fn forward(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches
          }
          try rd.clock(e, Round.clock_wait);
          if (graphs) |g| {
@@ -7756,7 +8036,7 @@
 +            const key_bp: u2 = @intCast(std.math.clamp(rd.eff_bp_mode, 0, 3));
 +            const key_coal: u3 = @intCast(if (rd.coalesce_mode > 0 and rd.r <= 32) std.math.clamp(rd.coalesce_mode, 0, 4) else 0);
 +            const key_swo = rd.split_wo_en and e.two == null and e.ring != null and !rd.batch_bf16 and !do_dw_round;
-+            try g.run(.{ .rows = @intCast(rd.r), .bucket = rd.bucket, .stretch = sn, .bf16 = rd.batch_bf16, .pcssp = do_pcssp, .dual_wave = do_dw_round, .igdrem = do_igdrem, .hot_bp = key_bp, .sh_ov = rd.shared_overlap_en, .tree = rd.tree_mode, .coal = key_coal, .split_wo = key_swo, .head_fast = use_head_fast }, e, rd, ch, cs, rings, &cy, li, end);
++            try g.run(.{ .rows = @intCast(rd.r), .bucket = rd.bucket, .stretch = sn, .bf16 = rd.batch_bf16, .pcssp = do_pcssp, .dual_wave = do_dw_round, .igdrem = do_igdrem, .hot_bp = key_bp, .sh_ov = rd.shared_overlap_en, .tree = rd.tree_mode, .coal = key_coal, .split_wo = key_swo, .head_fast = use_head_fast, .full_logits = full_logits_f }, e, rd, ch, cs, rings, &cy, li, end);
          } else try stretch(e, rd, ch, cs, rings, &cy, li, end, probe);
 +        if (do_pcssp and end == 12) {
 +            try tri_basic.collapse(e.t, cy.h, cy.pre, rd.pcssp_h12, rd.r, e.c.hidden);
@@ -7785,13 +8065,7 @@
 +            rd.pcssp_r2_out = r2_u;
 +        }
          try rd.clock(e, Round.clock_tail);
-         if (!ahead) try engramAhead(e, eh orelse return error.NoEngramTables, seq, rows, &ah, stagger_second);
--        if (stagger_second and li == engram_layers[0] and end == engram_layers[1]) {
-+        if (stagger_second and li == engram_layers[0]) {
-             const host = eh.?;
-             const table = host.tables.layers.get(engram_layers[1]) orelse return error.MissingEngramTable;
-             const t0 = stamp(host);
-@@ -1046,6 +1487,13 @@
+         if (!ahead) try engramAhead(e, eh orelse return error.NoEngramTables, seq, rows, &ah);
          ahead = true;
          li = end;
      }
@@ -7805,7 +8079,7 @@
      if (graphs != null) {
          try Probe.check(probe, .logits, w.layers.len, rd.logits);
          if (cy.ntap > 0) try Probe.check(probe, .taps, w.layers.len, rd.taps);
-@@ -1062,7 +1510,11 @@
+@@ -997,7 +1485,11 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
      const d = c.hidden;
      if (li == 0) {
          try rd.mark(e, .start);
@@ -7818,7 +8092,7 @@
          try rd.mark(e, .embed);
      }
      var sh = cy.sh;
-@@ -1094,6 +1546,22 @@
+@@ -1029,6 +1521,22 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
          // the attention mixes, the pending post fused in (pre_mix)
          h = try mix(e, rd, h, &spare, &pending, lay.hc_attn, pre, lay.attn_norm, rd.pre_a, R);
          try rd.mark(e, .mix_attn);
@@ -7841,7 +8115,7 @@
          if (std.mem.indexOfScalar(u16, c.dspark_taps.slice(), @intCast(l)) != null) {
              // one launch a tap, straight into its block of the taps buffer
              try tri_basic.tap(t, h, rd.taps + ntap * d * 2, c.dspark_taps.slice().len * d, R, d);
-@@ -1103,22 +1571,137 @@
+@@ -1038,22 +1546,137 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
          try attention(e, rd, ch, cs, rings, &sh, l);
          try rd.mark(e, .attn);
          try Probe.check(probe, .attn_out, l, rd.pa);
@@ -7959,7 +8233,7 @@
 +
 +                try rg.collectIntoWaveF32(e.s, 0, @intCast(R), dsts_hi[0..e.world], .{ 0, 0 }, .{ 0, 0 });
 +                try rg.collectIntoWaveF32(e.s, 1, @intCast(R), dsts_lo[0..e.world], lay.experts.shared_gate, lay.experts.shared_up);
-+                try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, lay.experts.shared_gate, lay.experts.shared_up, lay.experts.shared_down }, prefetch_budget / 2);
++                try rd.prefetch(e, &.{ .{ lay.hc_ffn[0], hcFnBytes(c) }, .{ lay.gate_w, @as(u64, c.experts) * c.hidden * 2 }, lay.experts.shared_gate, lay.experts.shared_up, lay.experts.shared_down }, (l2_mb[1] << 20));
 +            } else if (e.two) |tw| try tw.quarters(e, rd.pa, rd.ga, R, tw.ow, 4) else try e.gatherF32ActPrefetchBatch(rd.pa, rd.ga, R * d, lay.experts.shared_gate, lay.experts.shared_up, rd.batch_bf16);
 +            try rd.mark(e, .gather_a);
 +            try Probe.check(probe, .attn_gather, l, rd.ga);
@@ -7995,7 +8269,7 @@
      }
      try rd.joinSide(e); // (a stretch ends joined: the post reads the side work's post and comb)
      try rd.joinPrefetch(e);
-@@ -1129,12 +1712,19 @@
+@@ -1064,12 +1687,19 @@ fn stretch(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches, ri
      // the head on every row: the logits, the ranks' columns in rank order (g.permute(1, 0, 2))
      try tri_basic.collapseNorm(t, h, pre, w.norm, rd.xc, c.eps, R, d);
      const hn: usize = w.head.n;
@@ -8007,7 +8281,7 @@
 -    if (e.two) |tw| try tw.quarters(e, rd.hl, rd.hg, R, tw.hw, 4) else try e.gatherF32(rd.hl, rd.hg, R * hn);
 -    try Probe.check(probe, .head_gather, w.layers.len, rd.hg);
 -    for (0..e.world) |k| try e.ops.copyRows(e.s, rd.hg + k * R * hh * 4, hh * 4, rd.logits + k * hh * 4, e.world * hh * 4, hh * 4, R);
-+    const full_logits = if (std.c.getenv("TF_DS_FULL_LOGITS")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
++    const full_logits = rd.round_full_logits or (if (std.c.getenv("TF_DS_FULL_LOGITS")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false);
 +    if (probe == null and e.two == null and !full_logits) {
 +        try e.ops.localTopk64(e.s, rd.hl, hn, hn, R, w.vocab_lo, rd.htop_local);
 +        try e.gatherF32(rd.htop_local, rd.htop_gather, R * 128);
@@ -8020,7 +8294,7 @@
      try rd.mark(e, .head);
      try Probe.check(probe, .logits, w.layers.len, rd.logits);
      if (ntap > 0) try Probe.check(probe, .taps, w.layers.len, rd.taps);
-@@ -1178,9 +1768,15 @@
+@@ -1113,9 +1743,15 @@ fn engramAhead(e: *const Engine, eh: *prompt.EngramHost, seq: []const i32, rows:
      const t0 = stamp(eh);
      for (windows) |w| {
          const start: usize = @intCast(rows.pos[w.row]);
@@ -8038,7 +8312,7 @@
      }
      ah.* = .{ .aio = eh.aio != null, .R = R };
      for (c.engram_layers.slice(), 0..) |li, j| {
-@@ -1223,7 +1819,8 @@
+@@ -1138,7 +1774,8 @@ fn engramLand(e: *const Engine, rd: *Round, eh: *prompt.EngramHost, ah: *const A
      const tbl = eh.tables.layers.get(@intCast(li)) orelse return error.MissingEngramTable;
      const k = eh.hi - eh.lo;
      const f0 = aheadRow(j) * k;
@@ -8047,8 +8321,8 @@
 +    const m = r_eff * k;
      const t1 = stamp(eh);
      if (ah.aio) {
-         const id = ah.ids[j];
-@@ -1234,9 +1831,14 @@
+         try eh.aio.?.wait(ah.ids[j]);
+@@ -1146,9 +1783,14 @@ fn engramLand(e: *const Engine, rd: *Round, eh: *prompt.EngramHost, ah: *const A
      const t2 = stamp(eh);
      const w0 = f0 * tbl.row_w;
      const s0 = f0 * tbl.row_s;
@@ -8065,9 +8339,11 @@
      if (eh.io != null) {
          eh.t_read += t2 - t1;
          eh.t_decode += t3 - t2;
+diff --git a/zig/src/families/dsv41/sampling.zig b/zig/src/families/dsv41/sampling.zig
+index d178fd0e6..9aa943350 100644
 --- a/zig/src/families/dsv41/sampling.zig
 +++ b/zig/src/families/dsv41/sampling.zig
-@@ -97,6 +97,90 @@
+@@ -124,6 +124,90 @@ pub fn argmax(row: []const f32) usize {
      return best;
  }
  
@@ -8157,7 +8433,9 @@
 +
  /// sample_rows for one row of fp32 logits at absolute position `position`: the token.
  pub fn sampleRow(row: []const f32, position: u64, s: Sampling) !i64 {
-     if (s.temperature <= 0) return @intCast(argmax(row));
+     return sampleRowWith(std.heap.c_allocator, row, position, s);
+diff --git a/zig/src/families/dsv41/tri_attn.zig b/zig/src/families/dsv41/tri_attn.zig
+index 70f5e9eba..f3b8b734b 100644
 --- a/zig/src/families/dsv41/tri_attn.zig
 +++ b/zig/src/families/dsv41/tri_attn.zig
 @@ -3,6 +3,7 @@
@@ -8168,7 +8446,7 @@
  const aot = cuda.aot;
  const Tri = tri.Tri;
  const u = tri.u;
-@@ -35,6 +36,17 @@
+@@ -35,6 +36,17 @@ pub const Rot = struct { cos: u64, sin: u64, rd: usize, suh: u64, xh: u64, gh: u
  /// A split call's partials (rows <= decode_rows; Python allocates them): pm, pl fp32 [R * H * 8], po fp32 [R * H * 8 * HD].
  pub const Parts = struct { pm: u64, pl: u64, po: u64 };
  
@@ -8186,7 +8464,7 @@
  /// sparse_attn's arguments, Python's keyword defaults as field defaults.
  pub const Attn = struct {
      /// q [rows, h, hd] bf16; out the same shape (Python: empty_like(q) when not given)
-@@ -69,6 +81,8 @@
+@@ -69,6 +81,8 @@ pub const Attn = struct {
      parts: Parts = .{ .pm = 0, .pl = 0, .po = 0 },
      /// a small prompt chunk run as a large one (one split, out directly: the prompt chunks' variant)
      one_split: bool = false,
@@ -8195,7 +8473,7 @@
  };
  
  /// sparse_attn: q -> out (o [R, H, HD]); window keys from wsrc, compressed keys comp[idx[r, j]].
-@@ -104,18 +118,38 @@
+@@ -104,18 +118,38 @@ pub fn sparseAttn(t: Tri, a: Attn) !void {
      const cbase = if (based) a.cbase orelse a.wbase.? else a.pos;
      // switch "attn_pf" (on in the served build): a split's window keys into L2 before its PDL wait
      const wpf = a.ring and !final;
@@ -8246,9 +8524,11 @@
      const merged = [_]aot.Arg{ p("PM", "*fp32", pp.pm), p("PL", "*fp32", pp.pl), p("PO", "*fp32", pp.po), p("SINK", "*fp32", a.sink), p("OUT", "*bf16", a.out) };
      if (a.rot) |r| {
          // switch "merge_reg" (on in the served build): the head's row kept in registers when HD is a power of two
+diff --git a/zig/src/families/dsv41/tri_markov.zig b/zig/src/families/dsv41/tri_markov.zig
+index 2a2acf2fd..85f24c2d7 100644
 --- a/zig/src/families/dsv41/tri_markov.zig
 +++ b/zig/src/families/dsv41/tri_markov.zig
-@@ -59,6 +59,28 @@
+@@ -59,6 +59,28 @@ pub const Markov = struct {
      bp: usize,
      // the head's logits one row of lg_w columns a row (a 2D node's quarter, draft2d.zig); 0: TP2's [segs, rows, n_cols]
      lg_w: usize = 0,
@@ -8277,7 +8557,7 @@
  
      /// Markov.__init__'s geometry for rank s.rank of s.world (head and emb [V, rank]); fill then makes the cached rows.
      pub fn init(c: Config, s: Split, head: u64, emb: u64, none: u64) !Markov {
-@@ -113,11 +135,68 @@
+@@ -113,11 +135,68 @@ pub const Markov = struct {
          const tok = out + 8 * i;
          // _bias takes NP rows a launch (its tl.dot's N): a step of more streams runs it in NP-row pieces, as fill does;
          // a row's bias is its own (the rows of one launch never mix), so the pieces give the same bits as one launch
@@ -8349,15 +8629,11 @@
              p("STAGE", "*fp16", sc.stage),     int("s_row", m.cols),      p("PV", "*fp32", sc.pv),      p("PI", "*i32", sc.pi),
              int("n_rows", n),                  int("n_cols", nc),         int("seg0", m.seg0),          int("n_part", m.n_part),
          }, &.{ ci("BC", bc), t.pdlConst() });
+diff --git a/zig/src/families/dsv41/weights.zig b/zig/src/families/dsv41/weights.zig
+index 5bea18dcf..b23a39c64 100644
 --- a/zig/src/families/dsv41/weights.zig
 +++ b/zig/src/families/dsv41/weights.zig
-@@ -10,12 +10,12 @@
- const dio = @import("core").direct_io;
- 
- /// Bound cached expert staging independently of a layer's extent.
--const expert_stage_bytes = 4 << 20;
-+const expert_stage_bytes = 8 << 20; // BEAST Phase 14: 8.0-bpw mtp shared_experts trellis is 5.898 MiB
- 
+@@ -17,7 +17,7 @@ const span_piece = 64 << 20;
  /// An EXL3 linear in the strips layout: words int32 [N/128, K/16, 8, 8 * bits], fp16 suh [K] and svh [N].
  /// plan_n: the N its decode plan is made for, when not n: a 2D node's column part of a TP2 slice keeps that slice's
  /// plan (linear.py pinned plans), so its columns sum in the slice's K order.
@@ -8366,7 +8642,7 @@
  
  /// A layer's routed experts and its shared expert (the last entry), as exl3_experts.prepare lays them out. On a 2D node
  /// (exl3/experts2d.py prepare) gate / up hold its intermediate blocks (width of the half's down_k) and down its
-@@ -74,6 +74,8 @@
+@@ -94,6 +94,8 @@ pub const Layer = struct {
      gate_b: u64 = 0, // [E] f32
      gate_b_vl: u64 = 0, // [E] f32: the routing bias of image-span tokens (the checkpoint's extra gate_bias_vl)
      experts: Experts = undefined,
@@ -8375,7 +8651,7 @@
      engram_wkv: ?Linear = null, // this rank's hash columns' input rows
      engram_qk: u64 = 0, // q_weight * k_weight [hc, d] f32
  };
-@@ -83,11 +85,156 @@
+@@ -103,11 +105,156 @@ pub const DSpark = struct { blocks: []Layer, main_proj: Linear, main_norm: u64,
  /// A device tensor by the Python engine's dotted name.
  pub const Named = struct { name: []u8, ptr: u64, len: usize };
  
@@ -8532,7 +8808,7 @@
      vocab_lo: usize = 0,
      vocab_hi: usize = 0,
      layers: []Layer = &.{},
-@@ -97,6 +244,7 @@
+@@ -117,6 +264,7 @@ pub const Weights = struct {
      bytes: u64 = 0,
  
      pub fn deinit(w: *Weights) void {
@@ -8540,10 +8816,10 @@
          for (w.buffers.items) |*b| b.free();
          for (w.named.items) |n| w.gpa.free(n.name);
          w.buffers.deinit(w.gpa);
-@@ -153,8 +301,17 @@
-     expert_reads: u64 = 0,
-     expert_aligned_bytes: u64 = 0,
-     expert_read_ns: u64 = 0,
+@@ -185,8 +333,17 @@ const Loader = struct {
+     direct: ?dio.File = null, // the cache reopened for direct reads (no page cache to fill and then reclaim)
+     span_bytes: u64 = 0, // bytes read as spans and the time they took, for the load's log line
+     span_ns: u64 = 0,
 +    p16_ovl_idx: ?rank_cache.Index = null,
 +    p16_ovl_fp: ?*anyopaque = null,
 +    p16_ovl_hits: usize = 0,
@@ -8557,8 +8833,8 @@
 +        }
          L.host.deinit(L.gpa);
          L.aux.deinit(L.gpa);
-         if (L.expert_stage) |b| std.heap.page_allocator.free(b);
-@@ -222,11 +379,38 @@
+         if (L.span_buf) |b| std.heap.page_allocator.free(b);
+@@ -287,11 +444,38 @@ const Loader = struct {
      fn linear(L: *Loader, prefix: []const u8, cols: ?[2]usize, rows: ?[2]usize) !Linear {
          var kb: [256]u8 = undefined;
          var nb: [256]u8 = undefined;
@@ -8602,14 +8878,15 @@
          if (w16 % 8 != 0 or nt % 8 != 0) return error.UnexpectedTensor;
          try L.aux.resize(L.gpa, tr.len);
          strips(tr, L.aux.items, kt, nt, w16 * 2);
-@@ -256,19 +440,37 @@
+@@ -321,19 +505,38 @@ const Loader = struct {
      /// shared one, packed as pack_trellises packs them, with prepare's tables. `half`: the rank's intermediate; `gu`:
      /// gate / up's columns of it here (the half, or a 2D node's blocks); `dcols`: down's output columns (null: all).
-     fn experts(L: *Loader, p: []const u8, n: usize, half: [2]usize, gu: [2]usize, dcols: ?[2]usize, d: usize) !Experts {
+     fn experts(L: *Loader, p: []const u8, n: usize, half: [2]usize, gu: [2]usize, dcols: ?[2]usize, d: usize, rest: ?[2]usize, pair: ?u32) !Experts {
 -        const e_count = n + 1;
 +        var kb: [256]u8 = undefined;
 +        var nb: [256]u8 = undefined;
-+        const hot_bp_want = (n == 384) and (if (std.c.getenv("TF_DS_HOT_BITPLANE")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else false);
++        const bp_env_w = std.c.getenv("TF_DS_HOTBP_MODE") orelse std.c.getenv("TF_DS_HOT_BITPLANE");
++        const hot_bp_want = (n == 384) and (if (bp_env_w) |v| !std.mem.eql(u8, std.mem.span(v), "0") else false);
 +        const has_shadow = hot_bp_want and L.src == .cache and blk: {
 +            const tp = std.fmt.bufPrint(&nb, "{s}.ffn.hot_shadow.0.w1", .{p}) catch break :blk false;
 +            const tk = plan.partKey(&kb, tp, gu, null, "tr") catch break :blk false;
@@ -8644,8 +8921,8 @@
              for ([_][]const u8{ "w1", "w3", "w2" }, 0..) |proj, j| prefixes[e][j] = try std.fmt.allocPrint(L.gpa, "{s}.{s}", .{ ep, proj });
          }
          // exl3_parts' (cols, rows) of projection j: gate / up by output columns, down by input rows (and on a 2D
-@@ -315,9 +517,10 @@
-         registered = true;
+@@ -383,9 +586,10 @@ const Loader = struct {
+         L.w.bytes += total;
          var x: Experts = undefined;
          x.trellis = buf.ptr;
 -        x.shared_gate = .{ ptrs[n], sizes[n] }; // j = 0 (gate), e = n (the shared expert)
@@ -8658,7 +8935,7 @@
          x.count = @intCast(e_count);
          x.dims = @intCast(d);
          x.width = @intCast(width);
-@@ -333,6 +536,11 @@
+@@ -401,6 +605,11 @@ const Loader = struct {
          x.k2_d = .{ std.math.maxInt(u32), 0 };
          for (k2s[0 .. 2 * e_count]) |v| x.k2_gu = .{ @min(x.k2_gu[0], @as(u32, @intCast(v))), @max(x.k2_gu[1], @as(u32, @intCast(v))) };
          for (k2s[2 * e_count ..]) |v| x.k2_d = .{ @min(x.k2_d[0], @as(u32, @intCast(v))), @max(x.k2_d[1], @as(u32, @intCast(v))) };
@@ -8670,7 +8947,25 @@
          // stack(mats, j, n): every expert's scale row in order; suh_d is down's input signs on gate / up's blocks
          // (experts2d.prepare: the half's [gu - half), all of it but on a 2D node)
          const off = gu[0] - half[0];
-@@ -441,16 +649,167 @@
+@@ -416,7 +625,16 @@ const Loader = struct {
+             try L.aux.resize(L.gpa, e_count * s.len * 2);
+             for (0..e_count) |e| {
+                 const j = s.proj;
+-                const row = try L.entry(try plan.partKey(&kb, prefixes[e][j], pq.cols(j), pq.rows(j), s.part));
++                const skey = try plan.partKey(&kb, prefixes[e][j], pq.cols(j), pq.rows(j), s.part);
++                const row = L.entry(skey) catch |err| blk_scale: {
++                    if (has_mtp_k2 and e < n) {
++                        var fb_p: [256]u8 = undefined;
++                        var fb_k: [256]u8 = undefined;
++                        const orig_p = try std.fmt.bufPrint(&fb_p, "{s}.ffn.experts.{d}.{s}", .{ p, e, ([_][]const u8{ "w1", "w3", "w2" })[j] });
++                        break :blk_scale try L.entry(try plan.partKey(&fb_k, orig_p, pq.cols(j), pq.rows(j), s.part));
++                    }
++                    return err;
++                };
+                 if (row.len != s.src_len * 2) return error.UnexpectedTensor;
+                 @memcpy(L.aux.items[e * s.len * 2 ..][0 .. s.len * 2], row[s.off * 2 ..][0 .. s.len * 2]);
+             }
+@@ -592,16 +810,167 @@ pub fn load(gpa: std.mem.Allocator, d: *const cuda.Driver, src: Source, c: Confi
      errdefer w.deinit();
      var L: Loader = .{ .gpa = gpa, .d = d, .src = src, .w = &w };
      defer L.deinit();
@@ -8839,10 +9134,10 @@
      if (dspark and c.dspark_block > 0) {
          const blocks = try gpa.alloc(Layer, c.draft_layers);
          errdefer gpa.free(blocks);
-@@ -470,6 +829,231 @@
-             .conf = try L.plain(try std.fmt.bufPrint(&tb, "{s}.confidence_head.proj.weight", .{last}), null),
+@@ -622,6 +991,232 @@ pub fn load(gpa: std.mem.Allocator, d: *const cuda.Driver, src: Source, c: Confi
          };
      }
+     if (L.span_bytes > 0) std.log.info("rank cache: {d:.1} GiB of expert entries read whole in {d:.1} s", .{ @as(f64, @floatFromInt(L.span_bytes)) / (1 << 30), @as(f64, @floatFromInt(L.span_ns)) / 1e9 });
 +    // BEAST Phase 13 Gate 2B: Load 40x384 Hot-64 shadow lookup table if 449 experts loaded
 +    if (w.layers.len > 0 and w.layers[0].experts.count == 449) {
 +        const fopen_c = struct { extern "c" fn fopen([*:0]const u8, [*:0]const u8) ?*anyopaque; }.fopen;
@@ -8885,7 +9180,7 @@
 +        }
 +    }
 +    // BEAST Phase 13 Gate 3B: Load Prefill-Only (M >= 128) FP8 40L Attention shadow cache (p13_fp8_attn_rank{r}.bin)
-+    const want_fp8_pf = if (std.c.getenv("TF_DS_FP8_PREFILL_SHADOW")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
++    const want_fp8_pf = if (std.c.getenv("TF_DS_FP8_PREFILL_SHADOW")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
 +    if (want_fp8_pf) {
 +        const fopen_c = struct { extern "c" fn fopen([*:0]const u8, [*:0]const u8) ?*anyopaque; }.fopen;
 +        const fseek_c = struct { extern "c" fn fseek(*anyopaque, c_long, c_int) c_int; }.fseek;
@@ -9068,6 +9363,7 @@
 +            }
 +        }
 +    }
-     if (L.expert_reads > 0) std.log.info("rank cache: expert reads={d} aligned_bytes={d} read_ns={d} cap_bytes={d}",
-         .{ L.expert_reads, L.expert_aligned_bytes, L.expert_read_ns, expert_stage_bytes });
++
      return w;
+ }
+ 

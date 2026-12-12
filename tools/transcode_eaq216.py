@@ -52,7 +52,7 @@ T_MAP = [
 ]
 
 EXPERT_RE = re.compile(r"^layers\.(\d+)\.ffn\.experts\.(\d+)\.(w1|w2|w3)\|([^|]+\|[^|]+)\|(tr|suh|svh)$")
-MTP_EXP_RE = re.compile(r"^mtp\.(\d+)\.ffn\.experts\.(\d+)\.(w1|w2|w3)\|.*\|tr$")
+MTP_EXP_RE = re.compile(r"^mtp\.(\d+)\.ffn\.experts\.(\d+)\.(w1|w2|w3)\|.*\|(tr|suh|svh)$")
 
 
 def read_rk_index(path: pathlib.Path):
@@ -159,19 +159,30 @@ def main():
                     cold_done += 1
                     continue
 
-            if args.transcode_mtp_k2 and MTP_EXP_RE.match(key) and (sh[2] // 16) > 2:
-                raw = fin.read(nb)
-                kt, nt, w16 = sh
-                out_b, _ = transcode_to_k2(raw, kt, nt, w16 // 16, do_verify=False)
-                # Keep verbatim original AND emit experts_k2 shadow key
-                fout.write(raw)
-                new_idx.append([key, dt, sh, cur_off, nb])
-                cur_off += nb
+            mm = MTP_EXP_RE.match(key) if args.transcode_mtp_k2 else None
+            if mm:
+                mpkind = mm.group(4)
                 k2_key = key.replace(".ffn.experts.", ".ffn.experts_k2.", 1)
-                fout.write(out_b)
-                new_idx.append([k2_key, dt, [kt, nt, 32], cur_off, len(out_b)])
-                cur_off += len(out_b)
-                continue
+                if mpkind == "tr" and (sh[2] // 16) > 2:
+                    raw = fin.read(nb)
+                    kt, nt, w16 = sh
+                    out_b, _ = transcode_to_k2(raw, kt, nt, w16 // 16, do_verify=False)
+                    # Keep verbatim original AND emit experts_k2 trellis entry
+                    fout.write(raw)
+                    new_idx.append([key, dt, sh, cur_off, nb])
+                    cur_off += nb
+                    fout.write(out_b)
+                    new_idx.append([k2_key, dt, [kt, nt, 32], cur_off, len(out_b)])
+                    cur_off += len(out_b)
+                    continue
+                if mpkind in ("suh", "svh"):
+                    # Keep verbatim original AND emit zero-copy alias index entry for experts_k2 scales
+                    raw = fin.read(nb)
+                    fout.write(raw)
+                    new_idx.append([key, dt, sh, cur_off, nb])
+                    new_idx.append([k2_key, dt, sh, cur_off, nb])
+                    cur_off += nb
+                    continue
 
             rem = nb
             while rem > 0:
