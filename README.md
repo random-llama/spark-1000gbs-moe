@@ -15,6 +15,17 @@
 
 ---
 
+## v1.1.0 Update — Phase 18.3 + Portable Overdrive v2 Core (`DeepSeek`, `GLM-5.3`, `Qwen4 / Cyber-Frost`)
+
+`v1.1.0` adds the **Phase 18.0–18.3** exactness & throughput sprint plus a **portable C/CUDA runtime core** (`kernels/beast_overdrive_core.{h,cu}`) tested across all 3 dual-Spark MoE architectures (`DeepSeek-V4.1-Flash`, `GLM-5.3-Flash`, `Qwen4-35B / Cyber-Frost-35B`):
+- **Exactness & Kernel Bug Fixes:** Replaced `tf_ds_local_topk64_kernel` with `dsv41_local_topk64_refill.cuh` (`39` regs, `0 B` spills, `0/64` structured mismatches), wired race-free `merge_tie.cuh` into `k2_transcode_eaq216.cu` (`0` `racecheck` hazards, `-31.07%` faster, `0/46,080` diffs), fixed multi-anchor `HotBP` protection (`probe.cu` `t0..t5` invariant), and added `STRICT_VERIFY=1` exact target verification.
+- **DeepSeek-V4.1-Flash Phase 18.3 (`:8897`, `1M` ctx):** Added **2-stage thinking closer** (`11/15 -> 15/15` RigMark gates), **layer-adaptive 3-bit reallocation + `5.0-bpw` attention + `64` 2-bit hot draft shadows + Top-2 coalesced MTP draft** (`-0.05856` nats lower ABBA NLL `0.90267 -> 0.84411`; `0.90014` SparkModelBench overall NLL across `54,957` tokens; `24/24` 2-hop needles), **CUDA 384-bit warp-bitmask `Coal4+Mask` + union-lock** (`0 B` spills, `0` sanitizer errors; ABBA `C4 128.9` / `C8 153.8`, `165.6` peak; ReceiptBench v0.3.0 `36/36` `C4 150.7 tok/s`), **Packed Short Prefill** (`200-req C8 p95 TTFT 1,316 -> 684–819 ms`, `-38%` to `-48%`), and **256-tok Radix Prefix Replay** (`32K 12.75s -> 0.35s` = `93,716 tok/s`, `262K 106.85s -> 0.46s` = `564,555 tok/s`).
+- **GLM-5.3-Flash `M2 Overdrive` (`:8898`, `1M` ctx):** `HEAD=q8` + `DENSE=q8` + `PREFILL_SHARE=0.90` + `16 GiB` cache -> `-0.02151` nats lower NLL (`1.07923 -> 1.05772`, within `0.00003` of `bf16` head), `15/15` RigMark, `11/12` Quality (`go-transfer-ledger` fixed), `24/24` needles, `69.85 s` Staggered C4 (`-4.7 s`), `261 ms` `47K` warm replay (`123x`), `36/36` ReceiptBench v0.3.0 (`Tool-Eval 89.0`).
+- **Qwen4 / Cyber-Frost-35B `Overdrive r8` (`:8000`, `1M` ctx):** Adds exact TP=2 `SHARD_HEAD=1` `/v1/completions` `32K` `prompt_logprobs` (`0.91379` NLL across `55,671` tokens, `0` non-finite) and `snap_tail` GDN/QSA prefix-cache replay (`32K` `6.19s -> 0.10s` = `343,016 tok/s`, `262K` `55.11s -> 0.29s` = `906,696 tok/s`), `15/15` RigMark, `24/24` needles, `473.1` C8 (`518.1` pk), `21.09 s` Staggered C4, and `157.0` C1 / `347.3` C4 / `46 ms` TTFT / `88.0` Tool-Eval Hard on local ReceiptBench v0.3.0 (`0` Xids).
+- **Updated Negative Results:** Documented 3 new empirical Phase 18 negative results in [`docs/NEGATIVE_RESULTS.md`](docs/NEGATIVE_RESULTS.md) (`#9` Multi-Window `IG-DREM`, `#10` Loose `Coal5`, `#11` upstream `TF_GLM_W8A8`).
+
+---
+
 ## Headline Effective-Iron Scorecard (Dual DGX Spark TP=2, 1M Context Pool, 0 Xids)
 
 Using the standardized $3.0\text{-bpw}$ active-weight equivalence ($M_{\text{active}} = 7.752\text{ GB/tok}$, $\text{BW}_{\text{eff}} = 7.752 \cdot \text{TPS}$):

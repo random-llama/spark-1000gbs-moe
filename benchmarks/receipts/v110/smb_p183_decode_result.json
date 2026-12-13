@@ -1,0 +1,157 @@
+{
+  "suite": "6696aedff9e31dfc611f683eb88e6ad867e8959f",
+  "protocol": {
+    "version": 2,
+    "decode_runs": 5,
+    "decode_cap": 8192,
+    "prefill_depths": [
+      8192,
+      32768,
+      65536,
+      131072,
+      262144
+    ],
+    "prefill_pairs": 3,
+    "c4": {
+      "depth": 16384,
+      "output": 400,
+      "interval_s": 1,
+      "repetitions": 3
+    },
+    "quality_tasks": [
+      "python-expiry",
+      "node-idempotency",
+      "go-worker-pool",
+      "go-transfer-ledger",
+      "statement-redact",
+      "stock-transfer",
+      "payment-recovery",
+      "ticket-routing",
+      "evidence-revisions",
+      "multilingual-evidence",
+      "long-context-retrieval",
+      "security-boundary"
+    ],
+    "task_seconds": 300,
+    "task_output_cap": 8192,
+    "fidelity": {
+      "corpus": "fidelity_corpus.json",
+      "skip_tokens": 32,
+      "timeout_s": 900
+    },
+    "needles": {
+      "seed": 20261202,
+      "depths": [
+        {
+          "depth": 16384,
+          "rows": 560
+        },
+        {
+          "depth": 32768,
+          "rows": 1120
+        },
+        {
+          "depth": 65536,
+          "rows": 2240
+        },
+        {
+          "depth": 131072,
+          "rows": 4250
+        }
+      ],
+      "tables_per_depth": 2,
+      "queries_per_table": 3,
+      "max_tokens": 2048,
+      "timeout_s": 900
+    },
+    "concurrency": {
+      "levels": [
+        1,
+        2,
+        4,
+        8
+      ],
+      "rounds": 3,
+      "output": 256,
+      "workload": "code",
+      "seed": 20260905
+    }
+  },
+  "upstreams": {
+    "rigmark": "946394fa53db83a6865f6e3ae56594e1c299fb2a",
+    "rigmark-quality": "452be9d2a9bb19c1085b8048991f6263df9f1b5f"
+  },
+  "model": "DeepSeek-V4.1-Flash",
+  "appliance": {
+    "hardware": "2x NVIDIA DGX Spark (GB10, 128 GB LPDDR5x unified memory each, 256 GB total, stock active air cooling, 3.0 GHz Cortex-X925 cap)",
+    "topology": "TP=2 across 2 nodes (spark-1 rank 0 + spark-2 rank 1) via dual-rail ConnectX-7 RoCE v2 RDMA",
+    "negotiated_link_speed": "Dual 100GbE / 200GbE ConnectX-7 RoCE DAC",
+    "model": "Mia-AiLab/DeepSeek-V4.1-Flash-EXL3-3.0bpw",
+    "model_revision": "c5534b90602b4090980a1c3ded1eb3b4d99a38d5",
+    "quantisation": "EXL3 Phase 18 Layer-Adaptive 3-bit/2-bit (7680 3-bit experts, 5.0-bpw Attn)",
+    "kv_cache_dtype": "FP8 (1M shared KV pool)",
+    "serving_engine": "TensorFold 1.0.2 + BeastLlama Phase 18 Overdrive v2 (refill.cuh Top-64 + race-free merge_tie K2 + anchor-invariant router + Packed Short Prefill + 256-tok Radix Cache + Decode-Graph Suffix + 665KB IG-DREM L15 + /v1/completions 32K logprobs)",
+    "serving_image": "tensorfold-dsv41:beast-p18",
+    "drafter": "MTP + DSpark + Dinkelbach adaptive speculation + IG-DREM L15 (AUROC 0.838)",
+    "context_limit": 1048576,
+    "scheduler": "8 lanes, 1M KV pool, Vision ON, DSpark ON, Packed Short Prefill + Decode-Graph Suffix",
+    "competing_traffic": "none"
+  },
+  "trial": "97bcfad68b8980e14214cec7",
+  "comparison_id": "sparkmodelbench-v1",
+  "effort": "low",
+  "portable": false,
+  "requested": [
+    "decode"
+  ],
+  "lanes": {
+    "decode": {
+      "code": {
+        "tokens_s": 84.569,
+        "last_s": 68.51,
+        "output_tokens": [
+          5812,
+          5838,
+          5615,
+          5514,
+          5984
+        ],
+        "gate": {
+          "passed": 5,
+          "total": 5
+        }
+      },
+      "prose": {
+        "tokens_s": 56.876,
+        "last_s": 37.55,
+        "output_tokens": [
+          2113,
+          2415,
+          1761,
+          3036,
+          2190
+        ],
+        "gate": {
+          "passed": 5,
+          "total": 5
+        }
+      },
+      "structured": {
+        "tokens_s": 112.133,
+        "last_s": 5.806,
+        "output_tokens": [
+          466,
+          716,
+          707,
+          608,
+          458
+        ],
+        "gate": {
+          "passed": 5,
+          "total": 5
+        }
+      }
+    }
+  },
+  "errors": {}
+}

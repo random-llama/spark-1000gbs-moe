@@ -1,0 +1,59 @@
+{
+  "label": "p183_probeA_coal5_tight",
+  "ts": 1797111666.2800832,
+  "nll": {
+    "passages": 4,
+    "scored_toks": 1991,
+    "mean_nll": 0.844109,
+    "per_passage": [
+      0.903507,
+      0.732831,
+      0.893394,
+      0.846705
+    ]
+  },
+  "blocks": [
+    {
+      "c1_code_tps": 55.18,
+      "c1_code_ttft_ms": 248.1,
+      "c1_prose_tps": 55.81,
+      "c1_prose_ttft_ms": 203.8,
+      "c4": {
+        "agg_tok_s": 135.54,
+        "p50_ttft_ms": 636.0,
+        "p95_ttft_ms": 636.5,
+        "skipped_sse": 0
+      },
+      "c8": {
+        "agg_tok_s": 165.58,
+        "p50_ttft_ms": 826.3,
+        "p95_ttft_ms": 826.9,
+        "skipped_sse": 0
+      }
+    },
+    {
+      "c1_code_tps": 56.02,
+      "c1_code_ttft_ms": 198.5,
+      "c1_prose_tps": 46.35,
+      "c1_prose_ttft_ms": 200.3,
+      "c4": {
+        "agg_tok_s": 122.18,
+        "p50_ttft_ms": 630.0,
+        "p95_ttft_ms": 630.4,
+        "skipped_sse": 0
+      },
+      "c8": {
+        "agg_tok_s": 141.99,
+        "p50_ttft_ms": 811.0,
+        "p95_ttft_ms": 812.2,
+        "skipped_sse": 0
+      }
+    }
+  ],
+  "median_c1_code": 55.6,
+  "median_c1_prose": 51.08,
+  "median_c4_agg": 128.86,
+  "median_c8_agg": 153.79,
+  "median_c8_p95_ttft": 819.5,
+  "total_skipped_sse": 0
+}

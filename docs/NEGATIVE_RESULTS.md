@@ -32,3 +32,12 @@ valid row assignments and leaving stale accumulator values (`max_diff = 9999.0`)
 is natively skipped by `decode_prep_kernel`, preserves `count[u] <= R` with
 `0.000000` numerical error under `compute-sanitizer`, and eliminates BOTH input
 Hadamard rotation and grouped GEMM execution for pruned slots.
+
+## Phase 18 (`v1.1.0`) Empirical Negative Results
+
+| # | Hypothesis / Technique | Measured Speed / Delta | Hardware Root Cause | Resolution |
+|---|---|---|---|---|
+| 9 | **Multi-Window (`C4/C8`) `IG-DREM` Mid-Stack Pruning** (`TF_DS_MULTI_WIN_IGDREM=1`, lifting `windows == 1` guard) | `C8: 150.8 -> 117.8 tok/s` (`-21.9%`), `0` Xids | Per-window tail compaction at `L15` broke static CUDA graph capture across heterogeneous `C8` window shapes and fragmented `m16n8k16` grouped-MoE row counts mid-layer, costing more dispatch & uncoalesced kernel latency than the pruned draft rows saved. | Reverted (`TF_DS_MULTI_WIN_IGDREM=0`). Keep `IG-DREM L15` (`AUROC=0.8377`) scoped to `windows == 1` and use `Coal5` (`anchor_min=2, spec_min=1, tau=0.18`) for multi-window `C4/C8`. |
+| 10 | **Loose `Coal5` + Flat Low `sc_slope` at `C8`** (`anchor_min=4, tau=0.065, sc_slope=0.70`) | `C8: 141.5 -> 89.9 tok/s` (`-36.5%`), `R_tot = 21.8` | Allowing `4` anchors/token across `21.8` active rows woke ~150+ unique experts per layer, saturating `273 GB/s` LPDDR5x bandwidth per Spark (`~1.1` tokens/expert) while pushing speculation depth too high. | Tuned to tight `Coal5` (`anchor_min=2, spec_min=1, tau=0.18, sc_slope=1.80`) + `64` 2-bit hot draft shadows + Top-2 coalesced MTP draft -> **`C4 128.9` (`150.7` RB `C4`), `C8 153.8` (`165.6` peak)** at bit-exact `0.84411` NLL. |
+| 11 | **GLM-5.3 `W8A8` Upstream Prefill Kernel** (`TF_GLM_W8A8=1` on `TensorFold 1.3.0 / 1104`) | No-op / unimplemented in pinned `1104` | Upstream `TensorFold 1.3.0` stashed `TF_GLM_W8A8`, leaving cold EXL3 4-bit prefill at native `~1,440-1,465 tok/s`. | Kept honest in `M2 Overdrive` (`HEAD=q8, DENSE=q8, PREFILL_SHARE=0.90, PREFILL_BUDGET=4096`): cut NLL by **`-0.02151` nats** (`1.07923 -> 1.05772`, within `0.00003` of `bf16` head), fixed `go-transfer-ledger`, cut Staggered C4 (`74.55s -> 69.85s`), and hit `261 ms` `47K` warm replay (`123x`). |
+
